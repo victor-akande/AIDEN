@@ -1,0 +1,13 @@
+# Never commit keys, cluster credentials or disk images
+*.key
+*.crt
+*.csr
+*.kubeconfig
+*.qcow2
+*.vmdk
+
+# Generated per site. These hold internal IPs, and this repository is public.
+# Remove the labs line if you move to a private repository and want labs in Git.
+/labs/*
+!/labs/.gitkeep
+/network/generated/

@@ -1,155 +1,271 @@
-# AIDEN Lab Setup Scripts
+# EDEN: network labs for a whole class, from one server
 
-This repository contains a collection of shell scripts that automate the installation, configuration, and teardown of AIDEN Lab in a Single-Node Kubernetes environment with Calico networking and KubeVirt.
+EDEN gives every student a private Windows VM with Huawei eNSP installed. Students connect over Remote Desktop (RDP) and need nothing on their laptop except an RDP client. One server runs everything, using Kubernetes, KubeVirt and Cilium.
 
----
+A lab is a small settings file. You create it, apply it, and delete it after class. Every VM starts from the same image and **resets to it whenever it stops**.
 
-## What is included
+- [What you need](#what-you-need)
+- [Quick start](#quick-start)
+- [Running a class](#running-a-class)
+- [Choosing how students connect](#choosing-how-students-connect)
+- [Changing a lab](#changing-a-lab)
+- [Fixing a student's seat](#fixing-a-students-seat)
+- [Watching traffic with Hubble](#watching-traffic-with-hubble)
+- [Script reference](#script-reference)
+- [Versions](#versions)
+- [Troubleshooting](#troubleshooting)
+- [Removing everything](#removing-everything)
+- [Security](#security)
 
-- `0-init.sh`
-  - Sets up the base Linux host for Kubernetes.
-  - Installs `containerd` and Kubernetes components (`kubeadm`, `kubelet`, `kubectl`).
-  - Configures the system for Kubernetes networking.
-  - Initializes a single-node Kubernetes cluster.
-  - Installs the Calico Container Network Interface (CNI).
+## What you need
 
-- `1-kubevirt-setup.sh`
-  - Installs the latest KubeVirt operator and custom resources.
-  - Downloads and installs the `virtctl` tool.
-  - Pulls the custom AIDEN Lab disk image into the containerd image store.
+| | |
+|---|---|
+| **Server** | x86_64 with VT-x or AMD-V, and nested virtualization turned on |
+| **Operating system** | One that uses `dnf`. Built for openEuler 24.03; RHEL, Rocky and Alma 9 or newer should work but are untested. Debian and Ubuntu are not supported yet. |
+| **cgroup v2** | Required. Kubernetes 1.35 and newer will not start on cgroup v1. |
+| **Memory** | About 8.5 GiB per seat at the default size, plus 4 GiB or more for the server |
+| **Disk** | 80 GiB free or more where `/var/lib/containerd` lives |
+| **Internet** | For setup only. Classes run without it. |
+| **Access** | Root on the server |
 
-- `2-deploy-vms.sh`
-  - Deploys one or more AIDEN Lab instances in the Kubernetes cluster using KubeVirt.
-  - Creates matching NodePort services so you can connect to each guest instance over RDP.
-
-- `3-teardown.sh`
-  - Attempts to remove the Kubernetes cluster and KubeVirt resources.
-  - Removes installed packages, configuration files, and generated state.
-  - Restores the system towards its previous state.
-
----
-
-## Important notes before you begin
-
-- These scripts are designed to be run on a Linux machine with root privileges.
-- The scripts assume a package manager available through `dnf`.
-- The scripts make changes to networking, firewall, and system configuration.
-- A reboot after teardown is recommended to fully restore the machine.
-
----
-
-## Usage guide
-
-### 0. Clone this repository
-
-Start by copying the repository to your machine.
+You do not have to check these by hand. This tests them all and changes nothing:
 
 ```bash
-git clone https://github.com/victor-akande/aiden-lab-setup-scripts.git
-cd aiden-lab-setup-scripts
-chmod +x *.sh
+./setup.sh --check
 ```
 
-### 1. Prepare and run the initial setup
+If the server is on cgroup v1, `./setup.sh` offers to switch it to v2. Reboot when it tells you to, then run it again.
 
-This script configures the host and builds the Kubernetes cluster.
+## Quick start
 
 ```bash
-sudo bash 0-init.sh
+git clone https://github.com/victor-akande/AIDEN.git
+cd AIDEN
+./setup.sh --check     # test the server, change nothing
+./setup.sh             # install everything
+lab/create.sh          # describe a lab
+lab/apply.sh ensp-lab  # start it
 ```
 
-You will be asked for:
+`setup.sh` turns off swap and firewalld, sets SELinux to permissive, and records the original settings so `teardown.sh` can put them back. It is safe to run again: finished steps are skipped.
 
-- a username to create
-- a password for that user
-- the Kubernetes version to install
-- the Pod network range
-- which network interface to use for the API server
+The Windows image is about 21 GB, so the first run depends on your connection.
 
-> Note: You may choose to leave the default options if they meet your requirements.
+## Running a class
 
-The script then configures system settings, installs `containerd`, installs Kubernetes, initializes the cluster, and installs Calico.
-
-### 2. Install KubeVirt and image tooling
-
-After the initial host and Kubernetes setup is complete, run:
+**1. Create the lab.** Answer the questions, or pass the answers:
 
 ```bash
-sudo bash 1-kubevirt-setup.sh
+lab/create.sh ccna-monday --seats 20 --memory 8Gi --cores 2 --access l2
 ```
 
-This script will:
+This only writes files to `labs/ccna-monday/`:
 
-- detect the latest KubeVirt release
-- install the KubeVirt operator and CRDs
-- install `virtctl`
-- pull the latest AIDEN Lab container image for the VMs into containerd
+| File | What it is |
+|---|---|
+| `lab.env` | Your settings. Edit this one. |
+| `manifests/` | One VM file and one Service file per seat, generated from `lab.env` |
+| `endpoints` | The address or port each seat keeps |
+| `connections.csv` | What to hand out to students (written by `apply.sh`) |
 
-### 3. Deploy one or more VMs
+KubeVirt creates each running instance (VMI) from its VM, so there is no separate VMI file.
 
-When the cluster is ready and KubeVirt is installed, deploy VMs with:
+**2. See what would happen.**
 
 ```bash
-bash 2-deploy-vms.sh
+lab/apply.sh ccna-monday --dry-run
 ```
 
-You will be asked for:
-
-- number of VMs to create
-- memory per VM
-- CPU cores per VM
-- VM name prefix
-
-Once completed, the script prints the RDP endpoint addresses for each VM.
-
-### 4. Teardown and restore the system
-
-When you want to remove the cluster and clean up changes, run:
+**3. Start it.** The script waits until Windows itself answers RDP on each seat, which takes a few minutes, then prints the connections.
 
 ```bash
-sudo bash 3-teardown.sh
+lab/apply.sh ccna-monday
 ```
 
-This script will attempt to:
+**4. During class,** see every seat and whether RDP answers:
 
-- reset the Kubernetes cluster
-- remove installed packages and configuration files
-- clean up network changes
-- restore swap, SELinux, and firewall settings
-- delete a custom user if requested
+```bash
+lab/status.sh ccna-monday
+```
 
-> Note: Running the teardown script does not guarantee a perfect restoration in every environment. A reboot after teardown is strongly recommended.
+**5. After class.** This erases the VMs and keeps the settings, so next week is just `lab/apply.sh ccna-monday` again.
 
----
+```bash
+lab/delete.sh ccna-monday
+```
 
-## Tips for success
+## Choosing how students connect
 
-- Run the scripts in order: `0-init.sh`, then `1-kubevirt-setup.sh`, then `2-deploy-vms.sh`.
-- If you are not sure which network interface to choose, select the one with the correct local IP address.
-- Keep an eye on the script output for any errors.
-- If the cluster becomes unstable or you need a fresh start, use `3-teardown.sh` and then rerun `0-init.sh`.
+| | `nodeport` | `l2` |
+|---|---|---|
+| Students type | `SERVER-IP:PORT` | An IP address |
+| LAN addresses needed | None | One per seat |
+| Prepare first | Nothing | Reserve addresses on the router |
+| Works across routers | Yes | Only on the server's own network segment |
 
----
+### Setting up addresses for `l2`
+
+1. On your router, reserve a group of addresses **outside the DHCP range**.
+2. Give them to Cilium, as a range or a whole block:
+
+```bash
+network/configure-l2.sh --range 10.1.1.12-10.1.1.17
+network/configure-l2.sh --cidr 10.1.1.32/27
+```
+
+A block's first and last addresses are left unused, so a `/27` gives 30 seats.
+
+The script stops if the addresses are outside the server's network, include the server or router, overlap another pool, belong to a running seat you would cut off, or are already in use. It cannot see devices that are switched off.
+
+All labs share this pool. Only services labelled `l2-announce: "true"` receive an address, so nothing else is exposed by accident.
+
+`l2` uses ARP to announce addresses. BGP is not set up by these scripts.
+
+## Changing a lab
+
+Run `lab/create.sh NAME` again, or edit `labs/NAME/lab.env` and regenerate:
+
+```bash
+lab/create.sh ccna-monday --regenerate
+lab/apply.sh ccna-monday
+```
+
+**Running seats are never restarted without your say-so**, because a restart erases the student's work:
+
+| You changed | What `apply.sh` does |
+|---|---|
+| Nothing | Leaves every seat alone |
+| Added seats | Creates only the new ones |
+| Memory, cores or image | Lists the affected seats and leaves them. Add `--recreate` to rebuild them. |
+| Fewer seats | Lists the extra ones and leaves them. Add `--prune` to delete them. |
+| `nodeport` to `l2`, or back | Replaces the addresses. VMs keep running, but students must reconnect. |
+
+If there is not enough memory, or an address is taken, it stops before creating any seat.
+
+## Fixing a student's seat
+
+A restart gives a clean copy of Windows and erases what was on the seat. Its address stays the same.
+
+```bash
+virtctl -n eden-ccna-monday restart seat-07
+```
+
+Each lab lives in its own namespace, called `eden-` plus the lab's name.
+
+## Watching traffic with Hubble
+
+**In a browser.** Hubble UI has no login, so it is not published on the network. On the server, run:
+
+```bash
+kubectl -n kube-system port-forward svc/hubble-ui 12000:80
+```
+
+Then, on your own computer, run this and open <http://localhost:12000>:
+
+```bash
+ssh -N -L 12000:localhost:12000 root@SERVER-IP
+```
+
+**In the terminal:**
+
+```bash
+cilium hubble port-forward &
+hubble observe --namespace eden-ccna-monday --follow
+```
+
+## Script reference
+
+Every script has `--help`. Run them as root.
+
+| Script | What it does |
+|---|---|
+| `setup.sh` | Runs the four install steps, then offers to set up `l2` |
+| `install/01-prepare-host.sh` | Checks and prepares the server, installs containerd |
+| `install/02-install-kubernetes.sh` | Creates the single-node cluster, without kube-proxy |
+| `install/03-install-cilium.sh` | Installs Cilium, Hubble (CLI and UI) and L2 announcements. On an existing Cilium, turns on only what is missing. |
+| `install/04-install-kubevirt.sh` | Installs KubeVirt and virtctl, downloads the Windows image |
+| `network/configure-l2.sh` | Sets the LAN addresses seats may use. `--show` lists them. |
+| `lab/create.sh` | Writes a lab's settings and manifests |
+| `lab/apply.sh` | Starts or updates a lab |
+| `lab/status.sh` | Shows seats, addresses and RDP state |
+| `lab/delete.sh` | Deletes a lab. `--purge` also deletes its settings. |
+| `teardown.sh` | Removes everything `setup.sh` added |
+| `tests/run.sh` | Tests the scripts' logic with a fake cluster |
+
+To run without questions, for example from automation, pass the options and `--yes`:
+
+```bash
+./setup.sh --interface eno1 --l2 10.1.1.32/27 --yes
+```
+
+### Settings in `lab.env`
+
+| Setting | Meaning |
+|---|---|
+| `SEATS`, `MEMORY`, `CORES` | Number of VMs, and the size of each |
+| `ACCESS` | `nodeport` or `l2` |
+| `NODEPORT_START` | First port to try, from 30000 to 32767 |
+| `IP_START` | First address to try in the pool. Empty means the first free one. |
+| `CPU_MODEL` | Keep `host-passthrough`: eNSP needs nested virtualization |
+| `IMAGE`, `IMAGE_PATH` | The Windows image, and the disk's path inside it |
+
+## Versions
+
+Every version is set in [`versions.env`](versions.env):
+
+| Component | Version |
+|---|---|
+| Kubernetes | 1.37.4 |
+| containerd | 2.2.4 |
+| Cilium | 1.20.2 (CLI 0.20.1, Hubble CLI 1.20.2) |
+| KubeVirt and virtctl | 1.9.0 |
+
+A routine `dnf update` will not change Kubernetes or containerd. The install scripts never downgrade anything, and never change the version of a running Cilium. After editing `KUBEVIRT_VERSION`, use `install/04-install-kubevirt.sh --upgrade`.
+
+Before changing versions, check that Kubernetes, Cilium and KubeVirt support each other, and try it on a spare machine.
+
+The Windows image is set to `:latest`, so a new download can bring a different image. Use a fixed tag in `LAB_IMAGE` if you need every class to be identical.
 
 ## Troubleshooting
 
-- If `0-init.sh` fails while installing packages, make sure your system can reach the configured repositories and has a working internet connection.
-- If `1-kubevirt-setup.sh` fails to pull the custom image, verify that `containerd` is running and that the image name is correct.
-- If `kubectl` cannot connect after setup, ensure the Kubernetes control plane is up and `kubectl` is using `/etc/kubernetes/admin.conf`.
+| Problem | What to do |
+|---|---|
+| `cgroup v1` check fails | Let `setup.sh` switch it, reboot, and run it again |
+| Nested virtualization check fails | Put `options kvm_intel nested=1` (AMD: `kvm_amd`) in `/etc/modprobe.d/kvm.conf` and reboot |
+| `kubeadm init` failed part-way | Run `kubeadm reset -f`, then `./setup.sh` again |
+| "Only N fit" | Use fewer seats or less memory, or delete another lab. VMs outside Kubernetes also use memory. |
+| A seat is not answering | Windows may still be starting. Run `lab/status.sh NAME`, then `kubectl -n eden-NAME describe vmi seat-01` |
+| A seat never starts | `kubectl -n eden-NAME get events --sort-by=.lastTimestamp` |
+| `l2` address unreachable | The student must be on the same network segment. Check `network/configure-l2.sh --show` and `cilium status`. |
+| "Manifests do not match lab.env" | Run `lab/create.sh NAME --regenerate` |
+| "Already used by" another service | Run `lab/create.sh NAME --regenerate` to pick another address |
 
----
+## Removing everything
 
-## Files at a glance
+```bash
+./teardown.sh --dry-run   # see what would go
+./teardown.sh
+```
 
-| File | Purpose |
-|------|---------|
-| `0-init.sh` | Initial host and Kubernetes setup with Calico networking |
-| `1-kubevirt-setup.sh` | Install KubeVirt operator, CRDs, and `virtctl` |
-| `2-deploy-vms.sh` | Create VMs and NodePort services for RDP access |
-| `3-teardown.sh` | Clean up and restore the machine after use |
+This deletes the cluster and **every lab**. It asks you to type the server's name first, and refuses to run on a cluster that `setup.sh` did not build. Containerd stays if it was there before, or if Docker uses it. Reboot afterwards.
 
----
+## Security
 
-## Final reminder
+- **Every seat has the same Windows login**, built into the image. Anyone who can reach a seat can sign in to it, including other students. Use EDEN in a supervised class on a trusted network.
+- Setup turns firewalld off and SELinux to permissive.
+- `--admin-user` gives that person full control of the cluster.
+- `labs/` is ignored by Git because it holds internal addresses.
 
-These scripts are a convenience layer for environment setup. They make significant system changes, so use them carefully and only on a machine where you can safely perform package installs and networking changes.
+## Folders
+
+```
+setup.sh  teardown.sh  versions.env
+install/   the four setup steps
+network/   LAN addresses for seats
+lab/       create, apply, status, delete
+labs/      your labs (created by lab/create.sh)
+lib/       shared code
+tests/     logic tests
+parked/    multi-node scripts, on hold and not part of this guide
+```
