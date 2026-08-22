@@ -43,6 +43,36 @@ use_cluster() {
     || die "Cannot reach the Kubernetes API. Is the cluster installed and running?"
 }
 
+# Wait until the API has answered several times in a row. wait_for_cluster [SECONDS]
+wait_for_cluster() {
+  local end=$((SECONDS + ${1:-600})) ok=0 told=0
+  while [ "$SECONDS" -lt "$end" ]; do
+    if kubectl get --raw /readyz --request-timeout=5s >/dev/null 2>&1; then ok=$((ok + 1)); else
+      ok=0; if [ "$told" = 0 ]; then info "Waiting for Kubernetes to answer again."; told=1; fi
+    fi
+    if [ "$ok" -ge 3 ]; then return 0; fi
+    sleep "${EDEN_POLL:-2}"
+  done
+  return 1
+}
+
+# register_image IMAGE [SECONDS]: make sure Kubernetes can find a downloaded image, then protect it.
+# containerd adds an entry under the image's ID and marks it "managed" when it is done. It skips images
+# that already carry that mark, so never set it here: clear it, and wait for containerd to put it back.
+register_image() {
+  local end=$((SECONDS + ${2:-600})) labels
+  ctr -n k8s.io images label "$1" io.cri-containerd.image= >/dev/null || return 1
+  while [ "$SECONDS" -lt "$end" ]; do
+    labels=$(ctr -n k8s.io images ls "name==$1") || labels=''
+    if grep -F 'io.cri-containerd.image=managed' <<<"$labels" >/dev/null; then
+      # Without this label Kubernetes may delete the image when the disk fills up
+      ctr -n k8s.io images label "$1" io.cri-containerd.pinned=pinned >/dev/null; return
+    fi
+    sleep "${EDEN_POLL:-2}"
+  done
+  return 1
+}
+
 confirm() {
   [ "$EDEN_YES" = 1 ] && return 0
   local reply
@@ -127,6 +157,27 @@ node_ip() {
 # Remember what the installer added, so teardown removes only that
 record_state() { mkdir -p "$EDEN_STATE_DIR"; chmod 700 "$EDEN_STATE_DIR"; grep -qxF "$2" "$EDEN_STATE_DIR/$1" 2>/dev/null || echo "$2" >> "$EDEN_STATE_DIR/$1"; }
 
+# Download, but drop a stalled connection after 20 seconds and try again
+fetch() { curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 20 --retry 6 --retry-all-errors --retry-delay 2 "$@"; }
+
+# fetch_big URL FILE: download in 8 pieces at once, much faster on a distant or lossy line.
+# Falls back to one plain download if the server cannot send pieces.
+fetch_big() {
+  local url=$1 out=$2 n=8 size part i ok=1 pids=()
+  size=$(fetch -I "$url" | tr -d '\r' | awk 'tolower($1)=="content-length:"{s=$2} END{print s+0}') || size=0
+  if [ "$size" -ge 8388608 ]; then
+    part=$(( size / n + 1 ))
+    for ((i = 0; i < n; i++)); do
+      fetch -r "$(( i * part ))-$(( i == n - 1 ? size - 1 : (i + 1) * part - 1 ))" -o "$out.part$i" "$url" & pids+=($!)
+    done
+    for i in "${pids[@]}"; do wait "$i" || ok=0; done
+    if [ "$ok" = 1 ]; then for ((i = 0; i < n; i++)); do cat "$out.part$i"; done > "$out"; fi
+    rm -f "$out".part*
+    if [ "$ok" = 1 ] && [ "$(stat -c %s "$out")" = "$size" ]; then return 0; fi
+  fi
+  fetch -o "$out" "$url"
+}
+
 # install_release_bin NAME BASE_URL   (expects BASE_URL.tar.gz and .sha256sum)
 install_release_bin() {
   local name=$1 base=$2 tmp file existed=0
@@ -134,7 +185,8 @@ install_release_bin() {
   [ -e "/usr/local/bin/$name" ] && existed=1
   tmp=$(mktemp -d)
   ( set -e; cd "$tmp"
-    curl -fsSL --retry 3 --remote-name-all "$base.tar.gz" "$base.tar.gz.sha256sum"
+    fetch_big "$base.tar.gz" "$file"
+    fetch -o "$file.sha256sum" "$base.tar.gz.sha256sum"
     sha256sum --check --quiet "$file.sha256sum"
     tar xzf "$file" "$name"
     install -m 0755 "$name" "/usr/local/bin/$name" ) || { rm -rf "$tmp"; die "Could not install $name."; }

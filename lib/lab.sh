@@ -15,7 +15,6 @@ valid_cores() { if [[ "$1" =~ ^[1-9][0-9]?$ ]]; then return 0; fi; warn "Cores m
 valid_memory() {
   if [[ "$1" =~ ^[1-9][0-9]*(Gi|Mi)$ ]]; then
     if [ "$(mem_mib "$1")" -ge 2048 ]; then
-      [ "$(mem_mib "$1")" -ge 4096 ] || warn "eNSP needs at least 4Gi."
       return 0
     fi
   fi

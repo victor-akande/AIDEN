@@ -3,6 +3,7 @@
 #   01-prepare-host.sh --check    run the checks only, change nothing
 set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
+source "$EDEN_ROOT/lib/os.sh"
 
 usage() { cat <<'U'
 Usage: install/01-prepare-host.sh [options]
@@ -57,7 +58,10 @@ fail() { echo "${_R}    FAIL${_N}  $*"; FAILED=1; }
 
 step "Checking this machine"
 [ "$(uname -m)" = x86_64 ] && ok "x86_64 processor" || fail "The lab image needs an x86_64 processor."
-command -v dnf >/dev/null && ok "dnf package manager" || fail "dnf is required (openEuler, RHEL, Rocky, Alma)."
+if os_detect; then
+  ok "$OS_NAME"
+  if [ "$CLUSTER" = 0 ] && other=$(containerd_conflict); then fail "The package '$other' clashes with containerd.io. Remove it first."; fi
+else fail "$OS_NAME is not supported. Use openEuler, RHEL, Rocky, Alma, Ubuntu or Debian."; fi
 
 cgroup_fs=$(stat -fc %T /sys/fs/cgroup 2>/dev/null || true)
 CGROUP_V2=1
@@ -84,18 +88,20 @@ disk_gib=$(( $(df -Pk "$disk_dir" | awk 'NR==2{print $4}') / 1048576 ))
 if [ "$CLUSTER" = 1 ] || [ "$disk_gib" -ge 80 ]; then ok "${disk_gib} GiB free for images and seats ($disk_dir)"
 else fail "Only ${disk_gib} GiB free on $disk_dir. At least 80 GiB is needed."; fi
 
-# All at once, because a slow link can take a while per site
-net=$(mktemp -d)
-i=0
-for url in https://pkgs.k8s.io https://download.docker.com https://github.com https://registry-1.docker.io https://quay.io https://registry.k8s.io; do
-  i=$((i+1))
-  ( if curl -sS -o /dev/null --retry 1 --retry-all-errors --connect-timeout 30 --max-time 40 "$url" 2>/dev/null; then echo "ok $url"; else echo "fail $url"; fi > "$net/$i" ) &
-done
-wait
-while read -r result url; do
-  if [ "$result" = ok ]; then ok "Can reach $url"; else fail "Cannot reach $url"; fi
-done < <(cat "$net"/*)
-rm -rf "$net"
+if [ "$CLUSTER" = 0 ]; then
+  # All at once, because a slow link can take a while per site
+  net=$(mktemp -d)
+  i=0
+  for url in https://pkgs.k8s.io https://download.docker.com https://github.com https://registry-1.docker.io https://quay.io https://registry.k8s.io; do
+    i=$((i+1))
+    ( if curl -sS -o /dev/null --retry 1 --retry-all-errors --connect-timeout 30 --max-time 40 "$url" 2>/dev/null; then echo "ok $url"; else echo "fail $url"; fi > "$net/$i" ) &
+  done
+  wait
+  while read -r result url; do
+    if [ "$result" = ok ]; then ok "Can reach $url"; else fail "Cannot reach $url"; fi
+  done < <(cat "$net"/*)
+  rm -rf "$net"
+fi
 
 if [ "$CLUSTER" = 1 ]; then
   ok "Kubernetes is already set up here"
@@ -117,13 +123,9 @@ else
 fi
 
 if [ "$CGROUP_V2" = 0 ] && [ "$CHECK" = 0 ] && [ "$CLUSTER" = 0 ]; then
-  if command -v grubby >/dev/null; then
-    if confirm "Switch this machine to cgroup v2? It takes effect after a reboot"; then
-      grubby --update-kernel=ALL --args="systemd.unified_cgroup_hierarchy=1"
-      echo; echo "cgroup v2 is set. Reboot, then run this script again."; exit 3
-    fi
-  else
-    info "Add 'systemd.unified_cgroup_hierarchy=1' to the kernel command line and reboot."
+  if confirm "Switch this machine to cgroup v2? It takes effect after a reboot"; then
+    enable_cgroup_v2 || die "Add 'systemd.unified_cgroup_hierarchy=1' to the kernel command line yourself, then reboot."
+    echo; echo "cgroup v2 is set. Reboot, then run this script again."; exit 3
   fi
 fi
 [ "$FAILED" = 0 ] || die "Fix the failed checks above, then run this again. Nothing was changed."
@@ -132,7 +134,7 @@ if [ "$CLUSTER" = 1 ]; then echo; echo "Host already prepared; leaving it alone.
 
 # ---- Changes --------------------------------------------------------------
 echo
-echo "This will turn off swap and firewalld, set SELinux to permissive, and install containerd."
+echo "This will turn off swap and the firewall, set SELinux (if used) to permissive, and install containerd."
 confirm "Prepare this machine?" || die "Stopped. Nothing was changed."
 
 mkdir -p "$EDEN_STATE_DIR"; chmod 700 "$EDEN_STATE_DIR"
@@ -142,8 +144,9 @@ if [ ! -f "$EDEN_STATE_DIR/original.env" ]; then
     echo "ORIG_SELINUX_CONFIG=$(sed -n 's/^SELINUX=//p' /etc/selinux/config 2>/dev/null || true)"
     echo "ORIG_FIREWALLD_ENABLED=$(systemctl is-enabled firewalld 2>/dev/null || true)"
     echo "ORIG_FIREWALLD_ACTIVE=$(systemctl is-active firewalld 2>/dev/null || true)"
-    echo "ORIG_CONTAINERD=$(rpm -q --qf '%{VERSION}' containerd.io >/dev/null 2>&1 && echo present || echo absent)"
-    echo "ORIG_DOCKER_REPO=$([ -f /etc/yum.repos.d/docker-ce.repo ] && echo present || echo absent)"
+    echo "ORIG_UFW_ACTIVE=$([ "$(active_firewall)" = ufw ] && echo active || echo inactive)"
+    echo "ORIG_CONTAINERD=$([ -n "$(pkg_version containerd.io)" ] && echo present || echo absent)"
+    echo "ORIG_DOCKER_REPO=$(docker_repo_present && echo present || echo absent)"
   } > "$EDEN_STATE_DIR/original.env.tmp"
   mv "$EDEN_STATE_DIR/original.env.tmp" "$EDEN_STATE_DIR/original.env"
 fi
@@ -153,11 +156,19 @@ step "Turning off swap"
 swapoff -a
 # Tag the lines so teardown restores exactly these
 sed -i -E '/^[^#].*[[:space:]]swap[[:space:]]/ s/^/#EDEN# /' /etc/fstab
+# systemd also finds swap partitions by itself at boot, and kubelet will not start with swap on
+if [ "$(systemctl is-enabled swap.target 2>/dev/null)" != masked ]; then
+  touch "$EDEN_STATE_DIR/swap-masked"; systemctl mask swap.target
+fi
 
-step "SELinux permissive, firewalld off"
+step "Firewall off, SELinux permissive"
 setenforce 0 2>/dev/null || true
 if [ -f /etc/selinux/config ]; then sed -i 's/^SELINUX=enforcing$/SELINUX=permissive/' /etc/selinux/config; fi
-systemctl disable --now firewalld 2>/dev/null || true
+case $(active_firewall) in
+  firewalld) systemctl disable --now firewalld;;
+  ufw) ufw disable;;
+  *) systemctl disable firewalld 2>/dev/null || true;;
+esac
 
 step "Kernel modules and forwarding"
 printf 'overlay\nbr_netfilter\n' > /etc/modules-load.d/k8s.conf
@@ -171,22 +182,12 @@ sysctl -q -p /etc/sysctl.d/99-eden-k8s.conf
 [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || die "Could not turn on IP forwarding."
 
 step "Tools and containerd $CONTAINERD_VERSION"
-dnf install -y -q dnf-plugins-core jq python3 tar iproute iputils openssl conntrack-tools
-have=$(rpm -q --qf '%{VERSION}' containerd.io 2>/dev/null) || have=''
+pkg_tools
+have=$(pkg_version containerd.io)
 if [ -n "$have" ] && [ "$(version_cmp "$have" "$CONTAINERD_VERSION")" -ge 0 ]; then
   info "containerd $have is already installed; keeping it."
-else
-  if [ ! -f /etc/yum.repos.d/docker-ce.repo ]; then
-    curl -fsSL --retry 3 -o /etc/yum.repos.d/docker-ce.repo https://download.docker.com/linux/centos/docker-ce.repo
-  fi
-  # openEuler reports its own release number, so use the EL9 packages
-  sed -i 's/\$releasever/9/g' /etc/yum.repos.d/docker-ce.repo
-  dnf install -y "containerd.io-$CONTAINERD_VERSION" --disableexcludes=docker-ce-stable
-fi
-# Stop a routine 'dnf update' from changing containerd
-if [ -f /etc/yum.repos.d/docker-ce.repo ] && ! grep -q '^exclude=containerd.io' /etc/yum.repos.d/docker-ce.repo; then
-  sed -i '/^\[docker-ce-stable\]$/a exclude=containerd.io' /etc/yum.repos.d/docker-ce.repo
-fi
+else install_containerd "$CONTAINERD_VERSION"; fi
+hold_containerd
 mkdir -p /etc/containerd
 if [ -f /etc/containerd/config.toml ] && [ ! -f "$EDEN_STATE_DIR/containerd-config.orig" ]; then
   cp -a /etc/containerd/config.toml "$EDEN_STATE_DIR/containerd-config.orig"
@@ -197,6 +198,12 @@ if grep -q SystemdCgroup /etc/containerd/config.toml; then
 else
   sed -i -E '/runtimes\.runc\.options\][[:space:]]*$/a\            SystemdCgroup = true' /etc/containerd/config.toml
 fi
+# Download big layers in several pieces at once. The Windows image is one 21 GB
+# layer, and a single connection rarely fills the link.
+sed -i -E "/^[[:space:]]*\[plugins\.'io\.containerd\.transfer\.v1\.local'\]/,/^[[:space:]]*\[plugins\./{
+  s/max_concurrent_downloads = .*/max_concurrent_downloads = 8/
+  s/concurrent_layer_fetch_buffer = .*/concurrent_layer_fetch_buffer = 8388608/
+}" /etc/containerd/config.toml
 grep -q 'SystemdCgroup = true' /etc/containerd/config.toml || die "Could not set SystemdCgroup in the containerd config."
 systemctl enable containerd; systemctl restart containerd
 systemctl is-active --quiet containerd || die "containerd did not start. See: journalctl -u containerd"

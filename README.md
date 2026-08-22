@@ -22,8 +22,8 @@ A lab is a small settings file. You create it, apply it, and delete it after cla
 | | |
 |---|---|
 | **Server** | x86_64 with VT-x or AMD-V, and nested virtualization turned on |
-| **Operating system** | One that uses `dnf`. Built for openEuler 24.03; RHEL, Rocky and Alma 9 or newer should work but are untested. Debian and Ubuntu are not supported yet. |
-| **cgroup v2** | Required. Kubernetes 1.35 and newer will not start on cgroup v1. |
+| **Operating system** | openEuler 24.03 or Ubuntu 24.04. RHEL, Rocky, Alma 9 and Debian 12 or newer should work but are untested. |
+| **cgroup v2** | Required. Kubernetes 1.35 and newer will not start on cgroup v1. Some openEuler releases still start on v1; setup can switch it. |
 | **Memory** | About 8.5 GiB per seat at the default size, plus 4 GiB or more for the server |
 | **Disk** | 80 GiB free or more where `/var/lib/containerd` lives |
 | **Internet** | For setup only. Classes run without it. |
@@ -39,6 +39,8 @@ If the server is on cgroup v1, `./setup.sh` offers to switch it to v2. Reboot wh
 
 ## Quick start
 
+Run everything as root. On Ubuntu, start with `sudo -i`. On a minimal openEuler, install Git first with `dnf install -y git`.
+
 ```bash
 git clone https://github.com/victor-akande/AIDEN.git
 cd AIDEN
@@ -48,9 +50,23 @@ lab/create.sh          # describe a lab
 lab/apply.sh ensp-lab  # start it
 ```
 
-`setup.sh` turns off swap and firewalld, sets SELinux to permissive, and records the original settings so `teardown.sh` can put them back. It is safe to run again: finished steps are skipped.
+`setup.sh` turns off swap and the firewall (firewalld or ufw), sets SELinux to permissive where it is used, and records the original settings so `teardown.sh` can put them back. It is safe to run again: finished steps are skipped.
 
-The Windows image is about 21 GB, so the first run depends on your connection.
+### The Windows image
+
+The image is about 21 GB and holds one file, the Windows disk with eNSP installed. Setup downloads it once, in several pieces at a time, and marks it so Kubernetes never deletes it. Every seat on the server shares that one copy.
+
+To set up another server without downloading it again, save it to a file on a server that has it:
+
+```bash
+ctr -n k8s.io images export --platform linux/amd64 aiden-image.tar docker.io/victhedev/aiden:latest
+```
+
+Copy the file over, then run setup with it:
+
+```bash
+./setup.sh --image-file /path/to/aiden-image.tar
+```
 
 ## Running a class
 
@@ -221,7 +237,7 @@ Every version is set in [`versions.env`](versions.env):
 | Cilium | 1.20.2 (CLI 0.20.1, Hubble CLI 1.20.2) |
 | KubeVirt and virtctl | 1.9.0 |
 
-A routine `dnf update` will not change Kubernetes or containerd. The install scripts never downgrade anything, and never change the version of a running Cilium. After editing `KUBEVIRT_VERSION`, use `install/04-install-kubevirt.sh --upgrade`.
+A routine system update will not change Kubernetes or containerd. The install scripts never downgrade anything, and never change the version of a running Cilium. After editing `KUBEVIRT_VERSION`, use `install/04-install-kubevirt.sh --upgrade`.
 
 Before changing versions, check that Kubernetes, Cilium and KubeVirt support each other, and try it on a spare machine.
 
@@ -233,6 +249,10 @@ The Windows image is set to `:latest`, so a new download can bring a different i
 |---|---|
 | `cgroup v1` check fails | Let `setup.sh` switch it, reboot, and run it again |
 | Nested virtualization check fails | Put `options kvm_intel nested=1` (AMD: `kvm_amd`) in `/etc/modprobe.d/kvm.conf` and reboot |
+| Setup is slow or downloads time out | Check the internet line: `ping -c 50 1.1.1.1` should lose nothing. Then run `./setup.sh` again; it carries on where it stopped. |
+| Every new connection takes 15 seconds | Your router may not answer IPv6 lookups. Point the server at another DNS server, such as `1.1.1.1`. |
+| `dnf` is very slow on openEuler | Use a nearer mirror from [openeuler.org/en/mirror/list](https://www.openeuler.org/en/mirror/list/) in `/etc/yum.repos.d/openEuler.repo` |
+| "clashes with containerd.io" | Remove the distribution's own `containerd` or `docker.io` package first |
 | `kubeadm init` failed part-way | Run `kubeadm reset -f`, then `./setup.sh` again |
 | "Only N fit" | Use fewer seats or less memory, or delete another lab. VMs outside Kubernetes also use memory. |
 | A seat is not answering | Windows may still be starting. Run `lab/status.sh NAME`, then `kubectl -n eden-NAME describe vmi seat-01` |
@@ -253,7 +273,7 @@ This deletes the cluster and **every lab**. It asks you to type the server's nam
 ## Security
 
 - **Every seat has the same Windows login**, built into the image. Anyone who can reach a seat can sign in to it, including other students. Use EDEN in a supervised class on a trusted network.
-- Setup turns firewalld off and SELinux to permissive.
+- Setup turns the firewall off and SELinux to permissive.
 - `--admin-user` gives that person full control of the cluster.
 - `labs/` is ignored by Git because it holds internal addresses.
 

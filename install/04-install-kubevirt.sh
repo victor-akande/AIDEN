@@ -8,21 +8,24 @@ Usage: install/04-install-kubevirt.sh [options]
   --check        Report what is installed. Changes nothing.
   --upgrade      Allow upgrading an older KubeVirt to the pinned version
   --pull         Download the lab image again even if it is cached
+  --image-file F Load the lab image from a file instead of downloading it
   --skip-image   Do not download the lab image
   --yes          Ask nothing
 U
 }
-CHECK=0 UPGRADE=0 PULL=0 SKIP=0
+CHECK=0 UPGRADE=0 PULL=0 SKIP=0 IMAGE_FILE=''
 while [ $# -gt 0 ]; do case $1 in
   --check) CHECK=1; shift;;
   --upgrade) UPGRADE=1; shift;;
   --pull) PULL=1; shift;;
   --skip-image) SKIP=1; shift;;
+  --image-file) need_value "$@"; IMAGE_FILE=$2; shift 2;;
   --yes) EDEN_YES=1; shift;;
   -h|--help) usage; exit 0;;
   *) usage >&2; die "Unknown option: $1";;
 esac; done
 need_root
+[ -z "$IMAGE_FILE" ] || [ -r "$IMAGE_FILE" ] || die "Cannot read $IMAGE_FILE."
 use_cluster
 need_cmds ctr curl
 
@@ -52,19 +55,32 @@ if [ "$install" = 1 ]; then
   kubectl wait --for=condition=Established crd/kubevirts.kubevirt.io --timeout=2m
   kubectl -n kubevirt rollout status deploy/virt-operator --timeout=5m
   kubectl apply -f "$rel/kubevirt-cr.yaml"
-  kubectl -n kubevirt wait kubevirt/kubevirt --for=condition=Available --timeout=15m
+  info "Downloading and starting its parts. This takes a few minutes, or longer on a slow link."
+  if ! kubectl -n kubevirt wait kubevirt/kubevirt --for=condition=Available --timeout=30m; then
+    kubectl -n kubevirt get pods | grep -v Running || true
+    kubectl -n kubevirt get events --field-selector type=Warning -o json | jq -r '[.items[].message|select(test("pull"))]|last // empty' | cut -c1-300
+    die "KubeVirt is not ready. Kubernetes keeps trying, so if this is a slow download, wait and run this again."
+  fi
 fi
 
 have=$(virtctl version --client 2>/dev/null | grep -oE 'GitVersion:"[^"]+"' | cut -d'"' -f2) || have=''
 if [ "$have" != "$want" ]; then
   step "Installing virtctl $want"
   [ -e /usr/local/bin/virtctl ] || record_state installed-bins /usr/local/bin/virtctl
-  tmp=$(mktemp); curl -fsSL --retry 3 -o "$tmp" "$rel/virtctl-$want-linux-amd64"
+  tmp=$(mktemp); fetch_big "$rel/virtctl-$want-linux-amd64" "$tmp"
   install -m 0755 "$tmp" /usr/local/bin/virtctl; rm -f "$tmp"
 fi
 
 if [ "$SKIP" = 0 ]; then
   if [ "$cached" = 1 ] && [ "$PULL" = 0 ]; then info "Lab image is already cached."
+  elif [ -n "$IMAGE_FILE" ]; then
+    step "Loading the lab image from $IMAGE_FILE (a few minutes)"
+    ctr -n k8s.io images import "$IMAGE_FILE"
+    ctr -n k8s.io images ls -q | grep -xF "$LAB_IMAGE" >/dev/null || die "$IMAGE_FILE does not contain $LAB_IMAGE."
   else step "Downloading the lab image (about 21 GB)"; ctr -n k8s.io images pull "$LAB_IMAGE"; fi
+  register_image "$LAB_IMAGE" || die "containerd has not registered $LAB_IMAGE, so seats could not start.
+       The disk may still be busy. Wait a few minutes and run this again."
+  # Unpacking keeps the disk so busy that Kubernetes can stop answering for a while
+  wait_for_cluster || die "Kubernetes is not answering. Wait a few minutes and run this again."
 fi
 echo; echo "KubeVirt is ready. Next: network/configure-l2.sh (for one IP per seat) or lab/create.sh"

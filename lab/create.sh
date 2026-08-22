@@ -70,7 +70,11 @@ q ACCESS "Access" valid_access
 if [ "$ACCESS" = nodeport ]; then q NODEPORT_START "First port" valid_nodeport
 elif [ -n "${opt[IP_START]:-}" ]; then q IP_START "" valid_ip_or_empty; fi
 lab_validate
+if [ "$(mem_mib "$MEMORY")" -lt 4096 ]; then warn "eNSP needs at least 4Gi. Smaller seats are only good for testing."; fi
 mkdir -p "$LAB_DIR"; lab_lock
+# A lab that was refused leaves nothing behind
+cleanup() { rm -rf "$LAB_DIR/.new"; if [ ! -f "$LAB_DIR/lab.env" ]; then rm -rf "$LAB_DIR"; fi; }
+trap cleanup EXIT
 ns_exists || true
 
 # ---- Give every seat an address -------------------------------------------
@@ -121,7 +125,6 @@ fi
 
 # ---- Write everything, then swap it in ------------------------------------
 new=$LAB_DIR/.new; rm -rf "$new"; mkdir -p "$new/manifests"
-trap 'rm -rf "$new"' EXIT
 cat > "$new/lab.env" <<Y
 # Settings for this lab. After editing, run:
 #   lab/create.sh $LAB_NAME --regenerate

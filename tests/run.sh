@@ -74,7 +74,7 @@ t "l2 addresses" eq "$(eps one)" "192.0.2.12 192.0.2.13 192.0.2.14 "
 t "second lab avoids first" "$C" two --seats 2 --access l2 --yes
 t "second lab addresses" eq "$(eps two)" "192.0.2.15 192.0.2.16 "
 t "pool too small" refuses "only 1 free addresses" "$C" three --seats 2 --access l2 --yes
-t "failed create writes nothing" test ! -e "$LABS_DIR/three/lab.env"
+t "failed create writes nothing" test ! -e "$LABS_DIR/three"
 t "grow keeps addresses" "$C" two --seats 3 --yes
 t "grown addresses" eq "$(eps two)" "192.0.2.15 192.0.2.16 192.0.2.17 "
 t "ports" "$C" ports --seats 2 --access nodeport --nodeport-start 32766 --yes
@@ -118,6 +118,74 @@ echo '{"metadata":{"name":"eden-two","labels":{}}}' > "$FAKE/ns-eden-two.json"
 t "foreign namespace refused" refuses "not made by these scripts" "$A" two --dry-run
 echo '{"status":{"phase":"Deploying"}}' > "$FAKE/kubevirt.json"
 t "KubeVirt not ready" refuses "KubeVirt is not ready" "$A" one --dry-run
+
+# ---- Linux families
+source "$ROOT/lib/os.sh"
+mkdir -p "$T/deb"
+cat > "$T/deb/dpkg-query" <<'K'
+#!/bin/bash
+case "${*: -1}" in containerd.io) echo -n 'hi 2.2.4-1~ubuntu.24.04~noble';; docker.io) echo -n 'rc 28.2';; epoch) echo -n 'ii 5:29.1.0-1~x';; *) exit 1;; esac
+K
+cat > "$T/deb/apt-cache" <<'K'
+#!/bin/bash
+echo ' kubelet | 1.37.40-1.1 | https://x Packages'; echo ' kubelet | 1.37.4-1.1 | https://x Packages'; echo ' kubelet | 1.37.3-1.1 | https://x Packages'
+K
+chmod +x "$T/deb/"*
+OS_FAMILY=debian; OLDPATH=$PATH; PATH=$T/deb:$PATH
+t "apt: held package version" eq "$(pkg_version containerd.io)" 2.2.4
+t "apt: version with epoch" eq "$(pkg_version epoch)" 29.1.0
+t "apt: removed package is absent" eq "$(pkg_version docker.io)" ""
+t "apt: unknown package is absent" eq "$(pkg_version nothing)" ""
+t "apt: exact version chosen" eq "$(_apt_version kubelet 1.37.4)" 1.37.4-1.1
+t "apt: missing version is empty" eq "$(_apt_version kubelet 1.36.0)" ""
+t "apt: no containerd clash" no containerd_conflict
+PATH=$OLDPATH
+t "OS details do not leak shell code" bash -c "source '$ROOT/lib/os.sh'; os_detect; [ -n \"\$OS_NAME\" ]"
+
+# ---- Downloads in pieces, against a small local web server (/r/ supports pieces, /p/ does not)
+cat > "$T/web.py" <<'K'
+import http.server, os, re, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_HEAD(self): self.reply(False)
+    def do_GET(self): self.reply(True)
+    def reply(self, body):
+        f = os.path.join(sys.argv[1], self.path[3:])
+        if not os.path.exists(f): self.send_error(404); return
+        data = open(f, 'rb').read(); code = 200
+        m = re.match(r'bytes=(\d+)-(\d+)', self.headers.get('Range', ''))
+        if m and self.path.startswith('/r/'):
+            data = data[int(m[1]):int(m[2])+1]; code = 206; open(sys.argv[1] + '/pieces', 'a').write('x')
+        self.send_response(code); self.send_header('Content-Length', str(len(data))); self.end_headers()
+        if body: self.wfile.write(data)
+    def log_message(self, *a): pass
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+open(sys.argv[1] + '/port', 'w').write(str(s.server_port)); s.serve_forever()
+K
+mkdir -p "$T/web"; head -c 9000001 /dev/urandom > "$T/web/big"; echo small > "$T/web/small"
+python3 "$T/web.py" "$T/web" & webpid=$!; trap 'kill $webpid 2>/dev/null; rm -rf "$T"' EXIT
+for _ in $(seq 50); do [ -s "$T/web/port" ] && break; sleep 0.1; done; web=http://127.0.0.1:$(cat "$T/web/port")
+got() { bash -c 'set -Eeuo pipefail; source "$1/lib/common.sh"; fetch_big "$2" "$3"' _ "$ROOT" "$1" "$T/got" && cmp "$T/got" "$2"; }
+t "large file joins up exactly" got "$web/r/big" "$T/web/big"
+t "large file came in 8 pieces" eq "$(wc -c < "$T/web/pieces")" 8
+t "server without pieces still works" got "$web/p/big" "$T/web/big"
+t "small file" got "$web/r/small" "$T/web/small"
+t "no pieces left behind" no ls "$T"/got.part*
+fetch_missing() { bash -c 'set -Eeuo pipefail; source "$1/lib/common.sh"; fetch() { curl -fsS "$@"; }; fetch_big "$2" "$3"' _ "$ROOT" "$web/r/none" "$T/none"; }
+t "missing file fails" no fetch_missing
+
+# ---- Registering the Windows image, with a fake containerd that marks it on the 3rd look (or never)
+cat > "$T/bin/ctr" <<'K'
+#!/bin/bash
+echo "$*" >> "$FAKE/ctr"
+if [ "$4" = ls ]; then n=$(grep -c 'images ls' "$FAKE/ctr"); echo "img $([ "$n" -ge "$MARK_AT" ] && echo io.cri-containerd.image=managed)"; fi
+K
+chmod +x "$T/bin/ctr"
+register() { : > "$FAKE/ctr"; MARK_AT=$1 EDEN_POLL=0.1 bash -c 'set -Eeuo pipefail; source "$1/lib/common.sh"; register_image img "$2"' _ "$ROOT" "$2"; }
+t "image: waits for containerd" register 3 10
+t "image: never sets the mark itself" no grep 'image=managed' "$FAKE/ctr"
+t "image: protected afterwards" eq "$(tail -1 "$FAKE/ctr")" "-n k8s.io images label img io.cri-containerd.pinned=pinned"
+t "image: gives up if never marked" no register 999 1
+t "image: not protected if never marked" no grep pinned "$FAKE/ctr"
 
 t "scripts parse" bash -c 'cd "$1"; for f in setup.sh teardown.sh lib/*.sh install/*.sh network/*.sh lab/*.sh; do bash -n "$f" || exit 1; done' _ "$ROOT"
 echo "$pass passed, $failed failed"; [ "$failed" = 0 ]

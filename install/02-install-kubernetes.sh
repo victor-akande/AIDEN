@@ -2,6 +2,7 @@
 # Install Kubernetes and create a single-node cluster without kube-proxy.
 set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
+source "$EDEN_ROOT/lib/os.sh"
 
 usage() { cat <<'U'
 Usage: install/02-install-kubernetes.sh [options]
@@ -47,21 +48,26 @@ load_env "$EDEN_STATE_DIR/install.env" NODE_IFACE NODE_IP POD_CIDR
 ip -o -4 addr show dev "$NODE_IFACE" | grep -F " $NODE_IP/" >/dev/null || die "$NODE_IFACE no longer has $NODE_IP. Run install/01-prepare-host.sh again."
 
 step "Installing Kubernetes $K8S_VERSION packages"
-minor=v${K8S_VERSION%.*}
-cat > /etc/yum.repos.d/kubernetes.repo <<R
-[kubernetes]
-name=Kubernetes
-baseurl=https://pkgs.k8s.io/core:/stable:/$minor/rpm/
-enabled=1
-gpgcheck=1
-gpgkey=https://pkgs.k8s.io/core:/stable:/$minor/rpm/repodata/repomd.xml.key
-exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
-R
-dnf install -y "kubelet-$K8S_VERSION" "kubeadm-$K8S_VERSION" "kubectl-$K8S_VERSION" --disableexcludes=kubernetes
+os_detect || die "$OS_NAME is not supported."
+install_kubernetes_packages "$K8S_VERSION"
 systemctl enable kubelet
 
+step "Downloading the Kubernetes images"
+# kubeadm would download these one at a time. Any that fail here, kubeadm tries again.
+kubeadm config images list --kubernetes-version="v$K8S_VERSION" | grep -v /kube-proxy: \
+  | xargs -P 8 -I{} sh -c 'ctr -n k8s.io images pull "$1" >/dev/null && echo "    $1"' _ {} \
+  || warn "Some images did not download. Trying again while creating the cluster."
+
 step "Creating the cluster (Cilium will replace kube-proxy)"
+# On a server with several network cards, kubelet may otherwise register the wrong address
+kubelet_env=/etc/sysconfig/kubelet; if [ "$OS_FAMILY" = debian ]; then kubelet_env=/etc/default/kubelet; fi
+echo "KUBELET_EXTRA_ARGS=--node-ip=$NODE_IP" > "$kubelet_env"
+
+# Download several images at once. By default a small one waits behind every big one.
+patches=$(mktemp -d)
+printf 'serializeImagePulls: false\nmaxParallelImagePulls: 5\n' > "$patches/kubeletconfiguration+merge.yaml"
 kubeadm init \
+  --patches="$patches" \
   --kubernetes-version="v$K8S_VERSION" \
   --skip-phases=addon/kube-proxy \
   --cri-socket=unix:///run/containerd/containerd.sock \
