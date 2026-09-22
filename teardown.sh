@@ -3,6 +3,7 @@
 set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 source "$EDEN_ROOT/lib/os.sh"
+source "$EDEN_ROOT/lib/workers.sh"
 
 usage() { cat <<'U'
 Usage: ./teardown.sh [options]
@@ -26,7 +27,7 @@ if [ "$OWN" = 1 ]; then load_env "$EDEN_STATE_DIR/original.env" ORIG_SELINUX_RUN
 KEEP_CONTAINERD=0
 if [ "$ORIG_CONTAINERD" = present ] || [ -n "$(pkg_version docker-ce)" ]; then KEEP_CONTAINERD=1; fi
 
-host=$(hostname)
+host=$(hostname) others=''
 echo "${_R}${_B}This erases the Kubernetes cluster on $host.${_N}"
 echo "  - Every lab, VM and Kubernetes setting is deleted. This cannot be undone."
 echo "  - Kubernetes packages, network settings and tools added by setup are removed."
@@ -37,6 +38,11 @@ else echo "  - Swap, SELinux and the firewall are left as they are (nothing was 
 if KUBECONFIG=/etc/kubernetes/admin.conf kubectl get --raw /readyz --request-timeout=5s >/dev/null 2>&1; then
   echo "Running now:"
   { KUBECONFIG=/etc/kubernetes/admin.conf kubectl get vmi -A --no-headers 2>/dev/null || true; } | awk '{print "    " $1 "/" $2 "  " $4} END {if (!NR) print "    no VMs"}'
+  others=$(KUBECONFIG=/etc/kubernetes/admin.conf workers) || others=''
+  if [ -n "$others" ]; then
+    echo "These workers are removed and restored too:"
+    awk '{print "    " $1 "  (" $2 ")"}' <<<"$others"
+  fi
 fi
 if [ "$OWN" = 0 ] && [ "$FORCE" = 0 ]; then
   echo; die "setup.sh did not build this cluster, so nothing was removed. Use --force only if you are certain."
@@ -44,6 +50,13 @@ fi
 if [ "$DRY" = 1 ]; then echo; echo "Dry run. Nothing was changed."; exit 0; fi
 echo; read -r -p "Type the server's name ($host) to erase it: " typed || typed=''
 [ "$typed" = "$host" ] || die "That does not match. Nothing was changed."
+
+if [ -n "$others" ]; then
+  while read -r node target <&3; do
+    step "Removing the worker $node"
+    reset_worker "$target" || warn "$node was not cleaned. On that server run: bash $WORKER_DIR/teardown.sh"
+  done 3<<<"$others"
+fi
 
 step "Resetting Kubernetes"
 # Reset stops Cilium first, and every other pod would then wait on it to remove its network. That all goes below anyway.

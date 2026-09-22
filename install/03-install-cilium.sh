@@ -69,7 +69,12 @@ else
   ! exists ds/kube-proxy || die "kube-proxy is running. This script expects a cluster made by install/02-install-kubernetes.sh."
   install_clis
   step "Installing Cilium $CILIUM_VERSION"
+  # Seats lose their LAN address when its lease is not renewed in time. The defaults (15s and 5s) are shorter
+  # than the pause a busy disk can cause. The price: after a server dies, others take over its addresses later.
   cilium install --version "$CILIUM_VERSION" \
+    --set l2announcements.leaseDuration=60s \
+    --set l2announcements.leaseRenewDeadline=50s \
+    --set l2announcements.leaseRetryPeriod=2s \
     --set kubeProxyReplacement=true \
     --set k8sServiceHost="$(node_ip)" \
     --set k8sServicePort=6443 \

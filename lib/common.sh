@@ -39,7 +39,13 @@ use_cluster() {
     export KUBECONFIG=/etc/kubernetes/admin.conf
   fi
   need_cmds kubectl jq
-  kubectl get --raw /readyz >/dev/null 2>&1 \
+  # Kubernetes can pause for some seconds while many seats start, so do not give up at once
+  local end=$((SECONDS + ${EDEN_API_WAIT:-30}))
+  until kubectl get --raw /readyz --request-timeout=5s >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$end" ] || break
+    sleep "${EDEN_POLL:-2}"
+  done
+  kubectl get --raw /readyz --request-timeout=5s >/dev/null 2>&1 \
     || die "Cannot reach the Kubernetes API. Is the cluster installed and running?"
 }
 
@@ -150,8 +156,10 @@ load_env() {
   done < "$file"
 }
 
+# Address of the main server (the control plane), whatever order the nodes are listed in
 node_ip() {
-  kubectl get nodes -o json | jq -r '[.items[0].status.addresses[]|select(.type=="InternalIP").address][0]'
+  kubectl get nodes -o json | jq -r '([.items[]|select(.metadata.labels["node-role.kubernetes.io/control-plane"]!=null)] + .items)[0]
+    | [.status.addresses[]|select(.type=="InternalIP").address][0]'
 }
 
 # Remember what the installer added, so teardown removes only that

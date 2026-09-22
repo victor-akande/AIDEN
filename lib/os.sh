@@ -11,8 +11,48 @@ os_detect() { # sets OS_FAMILY, OS_NAME, OS_ID, OS_CODENAME
   else OS_FAMILY=''; return 1; fi
 }
 
+# The daily refresh of the package lists holds dnf's lock, for many minutes on a slow line. It runs again later by itself.
+free_dnf() { systemctl stop dnf-makecache.service 2>/dev/null && systemctl reset-failed dnf-makecache.service 2>/dev/null || true; }
 # openEuler turns on its debug and source lists by default. They are large and not needed.
-_dnf() { dnf --disablerepo='*debuginfo*' --disablerepo='*source*' --setopt=retries=20 --setopt=timeout=60 "$@"; }
+_dnf() {
+  free_dnf
+  local mirror=(); mapfile -t mirror < <(mirror_options)
+  dnf --disablerepo='*debuginfo*' --disablerepo='*source*' --setopt=retries=20 --setopt=timeout=60 "${mirror[@]}" "$@"
+}
+
+# The official openEuler server can take ten minutes just to send the package lists. Its mirrors have the
+# same signed packages, so use the fastest one for these installs. The server's own settings stay as they are.
+OFFICIAL_MIRROR=https://repo.openeuler.org/
+MIRRORS="https://repo.huaweicloud.com/openeuler/ https://mirrors.tuna.tsinghua.edu.cn/openeuler/ https://mirrors.aliyun.com/openeuler/ https://mirrors.ustc.edu.cn/openeuler/ $OFFICIAL_MIRROR"
+REPO_DIR=${REPO_DIR:-/etc/yum.repos.d}
+
+official_repos() { # prints "NAME PATH" for each list that comes from the official server
+  cat "$REPO_DIR"/*.repo 2>/dev/null | awk -v o="$OFFICIAL_MIRROR" '/^\[/{id=$0; gsub(/[][]/,"",id)}
+    /^baseurl=/{u=substr($0,9); if (index(u,o)==1 && id !~ /debuginfo|source/) print id, substr(u,length(o)+1)}'
+}
+rank_mirrors() { # PATH; prints the mirrors that answer, fastest first
+  local file m
+  file=$(curl -fsSL -m 20 "${OFFICIAL_MIRROR}$1repodata/repomd.xml" | grep -oE 'repodata/[^"]*-primary\.xml[^"]*' | head -1) || true
+  [ -n "$file" ] || return 0
+  for m in $MIRRORS; do
+    { curl -sL -m 8 -r 0-7999999 -o /dev/null -w "%{http_code} %{speed_download} $m\n" "$m$1$file" || true; } &
+  done | awk '($1==200 || $1==206) && $2>0{print int($2), $3}' | sort -rn | cut -d' ' -f2
+}
+mirror_options() { # prints dnf options, one per line
+  local repos saved=$EDEN_STATE_DIR/mirrors list id path m urls
+  repos=$(official_repos | sed "s/\$basearch/$(uname -m)/"); [ -n "$repos" ] || return 0
+  if [ -z "$(find "$saved" -mmin -720 2>/dev/null)" ]; then
+    list=$(rank_mirrors "$(awk '$1=="everything"{p=$2} END{print p ? p : $2}' <<<"$repos")")
+    [ -n "$list" ] || return 0
+    mkdir -p "$EDEN_STATE_DIR"; chmod 700 "$EDEN_STATE_DIR"; echo "$list" > "$saved"
+    info "Fastest openEuler mirror: $(head -1 "$saved")" >&2
+  fi
+  while read -r id path; do
+    urls=''; while read -r m; do urls+="${urls:+,}$m$path"; done < "$saved"
+    # dnf goes to the next address if one fails
+    printf '%s\n' "--setopt=$id.metalink=" "--setopt=$id.baseurl=$urls"
+  done <<<"$repos"
+}
 # Wait for automatic updates to finish instead of failing, and never open a dialog
 _apt() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 -o Acquire::Retries=3 "$@"; }
 
@@ -112,7 +152,7 @@ R
 
 remove_kubernetes_packages() {
   case $OS_FAMILY in
-    rhel) dnf remove -y --disableexcludes=all kubelet kubeadm kubectl || true; rm -f /etc/yum.repos.d/kubernetes.repo;;
+    rhel) free_dnf; dnf remove -y --disableexcludes=all kubelet kubeadm kubectl || true; rm -f /etc/yum.repos.d/kubernetes.repo;;
     debian)
       apt-mark unhold kubelet kubeadm kubectl >/dev/null 2>&1 || true
       _apt purge -y kubelet kubeadm kubectl kubernetes-cni cri-tools || true
@@ -121,7 +161,7 @@ remove_kubernetes_packages() {
 }
 remove_containerd_package() { # present|absent: was the Docker repository here first?
   case $OS_FAMILY in
-    rhel) dnf remove -y --disableexcludes=all containerd.io || true
+    rhel) free_dnf; dnf remove -y --disableexcludes=all containerd.io || true
           if [ "$1" = absent ]; then rm -f /etc/yum.repos.d/docker-ce.repo; fi;;
     debian) apt-mark unhold containerd.io >/dev/null 2>&1 || true; _apt purge -y containerd.io || true
             rm -f /etc/apt/sources.list.d/eden-docker.list /etc/apt/keyrings/eden-docker.gpg;;

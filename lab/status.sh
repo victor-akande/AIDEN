@@ -16,7 +16,7 @@ for LAB_NAME in $labs; do
   NS=eden-$LAB_NAME
   echo; echo "${_B}$LAB_NAME${_N}"
   if ! kubectl get ns "$NS" >/dev/null 2>&1; then echo "  not deployed"; continue; fi
-  declare -A addr=() rdp=(); targets=()
+  declare -A addr=() rdp=() where=(); targets=()
   while read -r s m e; do
     [ -n "$s" ] || continue
     if [ "$m" = l2 ]; then addr[$s]=$e:3389; else addr[$s]=$nip:$e; fi
@@ -26,10 +26,12 @@ for LAB_NAME in $labs; do
     while read -r s word _; do if [ -n "$s" ]; then if [ "$word" = ready ]; then rdp[$s]=answers; else rdp[$s]='no answer'; fi; fi
     done <<<"$(python3 "$EDEN_ROOT/lib/rdp_wait.py" 0 "${targets[@]}" || true)"
   fi
-  printf '  %-10s %-22s %-22s %s\n' SEAT STATE ADDRESS RDP
+  while read -r s n; do if [ -n "$s" ]; then where[$s]=$n; fi
+  done <<<"$(kubectl -n "$NS" get vmi -o json | jq -r '.items[]|"\(.metadata.name) \(.status.nodeName//"-")"')"
+  printf '  %-10s %-22s %-22s %-10s %s\n' SEAT STATE ADDRESS RDP SERVER
   while IFS='|' read -r s state; do
     [ -n "$s" ] || continue
-    printf '  %-10s %-22s %-22s %s\n' "$s" "$state" "${addr[$s]:-none}" "${rdp[$s]:--}"
+    printf '  %-10s %-22s %-22s %-10s %s\n' "$s" "$state" "${addr[$s]:-none}" "${rdp[$s]:--}" "${where[$s]:--}"
   done <<<"$(kubectl -n "$NS" get vm -o json | jq -r '.items|sort_by(.metadata.name)[]|"\(.metadata.name)|\(.status.printableStatus//"Unknown")"')"
-  unset addr rdp
+  unset addr rdp where
 done

@@ -21,7 +21,7 @@ f=''
 case "${args[0]} ${args[1]:-}" in
   "get ns") f=ns-${args[2]:-all}.json; [ -f "$FAKE/$f" ] || exit 0;;
   "get svc") f=svc.json;; "get vm") f=vm.json;; "get nodes") f=nodes.json;; "get pods") f=pods.json;;
-  "get kubevirt") f=kubevirt.json;; "get cm") f=cm.json;; "get ciliumloadbalancerippools.cilium.io") f=pools.json;;
+  "get vmi") f=vmi.json;; "get kubevirt") f=kubevirt.json;; "get cm") f=cm.json;; "get ciliumloadbalancerippools.cilium.io") f=pools.json;;
   "get ciliuml2announcementpolicies.cilium.io") f=none.json;;
   *) exit 0;;
 esac
@@ -30,7 +30,7 @@ K
 printf '#!/bin/bash\nexit 0\n' > "$T/bin/arping"; chmod +x "$T/bin/"*
 echo '{"status":{"phase":"Deployed"}}' > "$FAKE/kubevirt.json"
 echo '{"data":{"enable-l2-announcements":"true"}}' > "$FAKE/cm.json"
-node() { echo '{"items":[{"metadata":{"name":"n1"},"spec":{},"status":{"addresses":[{"type":"InternalIP","address":"192.0.2.1"}],"allocatable":{"memory":"'"$1"'","pods":"110"}}}]}' > "$FAKE/nodes.json"; }
+node() { echo '{"items":[{"metadata":{"name":"n1","labels":{"eden/image-ready":"true"}},"spec":{},"status":{"addresses":[{"type":"InternalIP","address":"192.0.2.1"}],"allocatable":{"memory":"'"$1"'","pods":"110"}}}]}' > "$FAKE/nodes.json"; }
 pool() { echo '{"items":[{"metadata":{"name":"lan-pool"},"spec":{"blocks":['"$1"'],"serviceSelector":{"matchLabels":{"l2-announce":"true"}}}}]}' > "$FAKE/pools.json"; }
 node 130000000Ki; pool '{"start":"192.0.2.12","stop":"192.0.2.17"}'
 
@@ -119,6 +119,12 @@ t "foreign namespace refused" refuses "not made by these scripts" "$A" two --dry
 echo '{"status":{"phase":"Deploying"}}' > "$FAKE/kubevirt.json"
 t "KubeVirt not ready" refuses "KubeVirt is not ready" "$A" one --dry-run
 
+# ---- Kubernetes pausing for a moment
+mkdir -p "$T/flaky"; printf '#!/bin/bash\necho x >> "$FAKE/tries"; [ "$(wc -l < "$FAKE/tries")" -ge "$UP_AT" ]\n' > "$T/flaky/kubectl"; chmod +x "$T/flaky/kubectl"
+api() { rm -f "$FAKE/tries"; UP_AT=$1 EDEN_API_WAIT=2 EDEN_POLL=0.1 PATH=$T/flaky:$PATH bash -c 'set -Eeuo pipefail; source "$1/lib/common.sh"; use_cluster' _ "$ROOT"; }
+t "API: a short pause is waited out" api 4
+t "API: gives up in the end" refuses "Cannot reach the Kubernetes API" api 9999
+
 # ---- Linux families
 source "$ROOT/lib/os.sh"
 mkdir -p "$T/deb"
@@ -187,5 +193,210 @@ t "image: protected afterwards" eq "$(tail -1 "$FAKE/ctr")" "-n k8s.io images la
 t "image: gives up if never marked" no register 999 1
 t "image: not protected if never marked" no grep pinned "$FAKE/ctr"
 
-t "scripts parse" bash -c 'cd "$1"; for f in setup.sh teardown.sh lib/*.sh install/*.sh network/*.sh lab/*.sh; do bash -n "$f" || exit 1; done' _ "$ROOT"
+# ---- Several servers, with a fake ssh, kubeadm and ctr
+W=$T/w; mkdir -p "$W"; printf '#!/bin/bash\necho 0\n' > "$W/id"
+cat > "$W/ip" <<'K'
+#!/bin/bash
+echo '2: eno1    inet 192.0.2.1/24 brd 192.0.2.255 scope global eno1'
+K
+cat > "$W/ssh" <<'K'
+#!/bin/bash
+c=${*: -1}; t=${*: -2:1}; echo "$t $c" >> "$FAKE/ssh"
+[ ! -f "$FAKE/nokey" ] || { echo 'Permission denied (publickey).' >&2; exit 255; }
+case $c in
+  *"bash -s"*) cat >/dev/null; cat "$FAKE/facts";;
+  *"images ls"*) echo 'REF TYPE DIGEST'; echo "docker.io/victhedev/aiden:latest x $(cat "$FAKE/worker-image" 2>/dev/null)";;
+  *"images import"*) cat >/dev/null; cat "$FAKE/lands-as" > "$FAKE/worker-image";;
+  *--join*) cat > "$FAKE/joined";;
+  *hostname*) echo w1;;
+  *tar*|*teardown*) cat > "$FAKE/last-input";;
+esac
+K
+cat > "$W/ctr" <<'K'
+#!/bin/bash
+case "$*" in *"images ls"*) echo 'REF TYPE DIGEST'; echo 'docker.io/victhedev/aiden:latest x sha256:good';; *export*) echo "$*" >> "$FAKE/exports"; echo data;; esac
+K
+cat > "$W/kubeadm" <<'K'
+#!/bin/bash
+case "$*" in *create*) echo 'kubeadm join 192.0.2.1:6443 --token abcdef.0123456789abcdef --discovery-token-ca-cert-hash sha256:feed';; *) echo "$*" >> "$FAKE/kubeadm";; esac
+K
+chmod +x "$W/"*
+cat > "$W/kubectl" <<'K'
+#!/bin/bash
+case "$*" in
+  *"get cm kubeadm-config"*) jq -n --arg p "$(cat "$FAKE/podnet")" '{data:{ClusterConfiguration:("networking:\n  podSubnet: "+$p+"\n")}}';;
+  "version -o json") echo '{"serverVersion":{"gitVersion":"v1.37.9"}}';;
+  "get node "*"-o name") echo x >> "$FAKE/looks"; [ "$(wc -l < "$FAKE/looks")" -lt 3 ] || echo node/w1;;
+  "annotate node "*) echo "$*" >> "$FAKE/calls"; [ "$(cat "$FAKE/looks" 2>/dev/null | wc -l)" -ge 3 ];;
+  "get node "*) echo "$*" >> "$FAKE/calls"; echo '{"status":{"conditions":[{"type":"Ready","status":"True"},{"type":"DiskPressure","status":"False"}]}}';;
+  *) exec "$FAKE/../bin/kubectl" "$@";;
+esac
+K
+chmod +x "$W/kubectl"
+main='{"metadata":{"name":"m1","labels":{"eden/image-ready":"true","node-role.kubernetes.io/control-plane":""}},"spec":{},"status":{"nodeInfo":{"machineID":"mid-main"},"addresses":[{"type":"InternalIP","address":"192.0.2.1"}],"allocatable":{"memory":"20000000Ki","pods":"110"}}}'
+wk() { echo '{"metadata":{"name":"'"$1"'","annotations":{"eden/ssh":"root@192.0.2.2","eden/interface":"ens3.10"},"labels":{'"${2:-}"'}},"spec":{},"status":{"nodeInfo":{"machineID":"mid-w"},"addresses":[{"type":"InternalIP","address":"192.0.2.2"}],"allocatable":{"memory":"20000000Ki","pods":"110"}}}'; }
+ready='"eden/image-ready":"true"'
+nodes() { local IFS=,; echo '{"items":['"$*"']}' > "$FAKE/nodes.json"; }
+facts() { echo "${1:-w1} ${2:-mid-w} $(( $(date +%s) + ${3:-0} )) ens3 ${4:-192.0.2.2} ${5:-new}" > "$FAKE/facts"; }
+fresh() { rm -f "$FAKE"/{looks,ssh,joined,exports,kubeadm,worker-image,nokey,vmi.json}; : > "$FAKE/calls"; echo sha256:good > "$FAKE/lands-as"; echo 172.16.0.0/16 > "$FAKE/podnet"; nodes "$main"; facts; }
+add() { PATH=$W:$PATH EDEN_POLL=0.1 bash "$ROOT/cluster/add-worker.sh" 192.0.2.2 --yes "$@"; }
+rem() { PATH=$W:$PATH bash "$ROOT/cluster/remove-worker.sh" "$@"; }
+
+fresh; nodes "$(wk w1 "$ready")" "$main"
+t "main server found when listed second" eq "$(node_ip)" 192.0.2.1
+t "seats add up over servers" eq "$(PATH=$W:$PATH seat_capacity 8704 | head -1 | awk '{print ($1>=2)}')" 1
+nodes "$(wk w1)"
+t "server without the image takes no seats" eq "$(seat_capacity 8704 | head -1)" 0
+t "seats only go where the image is" grep -q 'eden/image-ready: "true"' "$LABS_DIR/one/manifests/seat-01-vm.yaml"
+nodes "$main" "$(wk w1 "$ready")"
+t "announces on every server's interface" eq "$(l2_interfaces eno1 | tr '\n' ' ')" "eno1 ens3.10 "
+t "interface pattern escapes dots" eq "$(l2_iface_regex ens3.10)" '^ens3\.10$'
+
+fresh; t "add worker" says "w1 is ready for seats" add
+t "join details arrive on standard input" eq "$(sort "$FAKE/joined" | tr '\n' ' ')" "JOIN_ENDPOINT=192.0.2.1:6443 JOIN_HASH=sha256:feed JOIN_TOKEN=abcdef.0123456789abcdef "
+t "token never on a command line" no grep -F 0123456789abcdef "$FAKE/ssh"
+t "join token deleted afterwards" grep -qx 'token delete abcdef' "$FAKE/kubeadm"
+t "image copied once" eq "$(wc -l < "$FAKE/exports")" 1
+t "worker opened for seats" grep -q 'label node w1 eden/image-ready=true' "$FAKE/calls"
+t "worker never downloads the image" no grep 'images pull' "$FAKE/ssh"
+nodes "$main" "$(wk w1)"; facts w1 mid-w 0 192.0.2.2 joined; rm "$FAKE/joined"
+t "adding again carries on" says "already in the cluster" add
+t "adding again does not rejoin" test ! -e "$FAKE/joined"
+t "adding again does not copy again" eq "$(wc -l < "$FAKE/exports")" 1
+fresh; echo sha256:bad > "$FAKE/lands-as"
+t "damaged copy refused" refuses "does not match" add
+t "damaged copy never opened for seats" no grep 'image-ready=true' "$FAKE/calls"
+fresh; touch "$FAKE/nokey"; t "missing key explained" refuses "ssh-copy-id root@192.0.2.2" add
+fresh; facts m1; t "duplicate name" refuses "already has a server called" add
+fresh; facts w1 mid-main; t "cloned machine ID" refuses "same machine ID" add
+fresh; facts w1 mid-w 500; t "clock wrong" refuses "clocks differ" add
+fresh; facts w1 mid-w 0 192.0.2.13; t "worker address inside the seat pool" refuses "inside the address pool" add
+fresh; facts w1 mid-w 0 192.0.2.2 joined; t "worker of another cluster" refuses "already belongs to a Kubernetes cluster" add
+fresh; echo 172.16.0.0/24 > "$FAKE/podnet"; t "pod network too small" refuses "only has room for 1 server" add
+fresh; facts m1 mid-main 0 192.0.2.1; t "adding itself" refuses "is this server" add
+t "refused servers never join" test ! -e "$FAKE/joined"
+t "strange address refused" refuses "not a server address" bash -c "source '$ROOT/lib/common.sh'; source '$ROOT/lib/workers.sh'; worker_target '-oProxyCommand=x'"
+
+fresh; nodes "$main" "$(wk w1 "$ready")"
+echo '{"items":[{"metadata":{"namespace":"eden-one","name":"seat-02"},"status":{"nodeName":"w1"}},{"metadata":{"namespace":"eden-one","name":"seat-01"},"status":{"nodeName":"m1"}}]}' > "$FAKE/vmi.json"
+t "remove: wrong name changes nothing" refuses "does not match" rem w1 <<<"w2"
+t "remove: nothing deleted" no grep -E '^(delete|drain)' "$FAKE/calls"
+t "remove: warns about seats" grep -q 'eden-one/seat-02' "$T/said"
+t "remove: only its own seats" no grep 'seat-01' "$T/said"
+t "remove: works" says "out of the cluster" rem w1 <<<"w1"
+t "remove: drained, then deleted" eq "$(grep -oE '^(drain|delete node)' "$FAKE/calls" | tr '\n' ' ')" "drain delete node "
+t "remove: worker cleaned" grep -q teardown "$FAKE/ssh"
+t "remove: main server refused" refuses "not a worker" rem m1
+fresh; nodes "$main" "$(wk w1 "$ready")"; touch "$FAKE/nokey"
+t "remove: broken server" says "out of the cluster" rem w1 --gone <<<"w1"
+node 130000000Ki
+
+# ---- Preparing workers beside the main server
+P=$T/p; mkdir -p "$P"; cp "$W/id" "$P/id"
+cat > "$P/ip" <<'K'
+#!/bin/bash
+echo "${*: -1} dev eno1 src 192.0.2.1 uid 0"
+K
+printf '#!/bin/bash\necho "$2 STREAM x"\n' > "$P/getent"
+cat > "$P/ssh" <<'K'
+#!/bin/bash
+c=${*: -1}; t=${*: -2:1}; n=${t##*.}; echo "$t $c" >> "$FAKE/ssh"
+case $c in
+  *"bash -s"*) cat >/dev/null; m=mid$n; [ ! -f "$FAKE/clone" ] || m=same; echo "w$n $m $(date +%s) ens3 192.0.2.$n new $(cat "$FAKE/done$n" 2>/dev/null)";;
+  *"stat -fc"*) if [ -f "$FAKE/v2-$n" ]; then echo cgroup2fs; else echo tmpfs; fi;;
+  *boot_id*) cat "$FAKE/boot$n" 2>/dev/null || echo first;;
+  *"systemctl reboot"*) echo second > "$FAKE/boot$n";;
+  *01-prepare*) touch "$FAKE/began$n"; [ ! -f "$FAKE/cg1-$n" ] || [ -f "$FAKE/boot$n" ] || exit 3
+     for _ in $(seq 50); do [ -f "$FAKE/began2" ] && [ -f "$FAKE/began3" ] && exit 0; sleep 0.1; done; exit 1;;
+  *tar*) cat >/dev/null;;
+esac
+K
+chmod +x "$P/"*
+pre() { PATH=$P:$PATH EDEN_POLL=0.1 bash "$ROOT/cluster/prepare-workers.sh" 192.0.2.2 192.0.2.3 --logs "$T/plogs" "$@"; }
+clean() { rm -rf "$FAKE"/{ssh,clone,boot?,began?,cg1-?,v2-?,done?} "$T/plogs"; mkdir -p "$T/plogs"; }
+clean; t "prepare: two workers at the same time" says "w3 is prepared" pre
+t "prepare: packages come before joining" eq "$(grep -c -- '--prepare' "$FAKE/ssh")" 2
+t "prepare: never joins" no grep -- '--join' "$FAKE/ssh"
+clean; touch "$FAKE/cg1-2"; t "prepare: no restart without permission" refuses "needs a reboot" pre
+t "prepare: really not restarted" no grep 'systemctl reboot' "$FAKE/ssh"
+clean; touch "$FAKE/cg1-2"; t "prepare: restarts for cgroup v2 when allowed" says "w2 is prepared" pre --reboot
+t "prepare: only that one restarted" eq "$(grep 'systemctl reboot' "$FAKE/ssh" | cut -d' ' -f1)" root@192.0.2.2
+clean; touch "$FAKE/cg1-2" "$FAKE/v2-3"; t "prepare: only the cgroup switch" says "w2 uses cgroup v2" pre --reboot --cgroup-only
+t "prepare: nothing else installed yet" no grep -- '--prepare' "$FAKE/ssh"
+t "prepare: worker on cgroup v2 left alone" no grep 'root@192.0.2.3.*01-prepare' "$FAKE/ssh"
+clean; touch "$FAKE/clone"; ( sleep 1; touch "$FAKE/began3" ) & t "prepare: clone left alone" refuses "same machine ID" pre
+t "prepare: clone not changed" no grep 'root@192.0.2.3.*01-prepare' "$FAKE/ssh"
+clean; ( . "$ROOT/versions.env"; echo "$K8S_VERSION,$DEFAULT_POD_CIDR,ens3" | tee "$FAKE/done2" > "$FAKE/done3" )
+t "prepare: finished workers are skipped" says "w2 is already prepared" pre
+t "prepare: nothing done twice" no grep 01-prepare "$FAKE/ssh"
+fresh; echo "$(cat "$FAKE/facts") 1.37.9,172.16.0.0/16,ens3" > "$FAKE/facts"
+t "prepared worker joins straight away" says "already prepared" add
+t "prepared worker is not prepared again" no grep 01-prepare "$FAKE/ssh"
+node 130000000Ki
+
+# ---- openEuler mirrors
+m=$T/mirror; mkdir -p "$m/repos" "$m/state"
+printf '[OS]\nbaseurl=https://repo.openeuler.org/v/OS/$basearch/\nmetalink=x\n[OS-source]\nbaseurl=https://repo.openeuler.org/v/source/\n[own]\nbaseurl=https://example.org/v/\n' > "$m/repos/a.repo"
+printf 'https://fast/\nhttps://slow/\n' > "$m/state/mirrors"
+opts() { REPO_DIR=$m/repos EDEN_STATE_DIR=$m/state bash -c 'set -Eeuo pipefail; source "$1/lib/common.sh"; source "$1/lib/os.sh"; mirror_options' _ "$ROOT"; }
+a=$(uname -m)
+t "mirrors: only the official lists, fastest first" eq "$(opts | tr '\n' ' ')" "--setopt=OS.metalink= --setopt=OS.baseurl=https://fast/v/OS/$a/,https://slow/v/OS/$a/ "
+rm "$m/repos/a.repo"; t "mirrors: nothing to change on other systems" eq "$(opts)" ""
+
+# ---- downloading the image in pieces, from a registry that drops connections
+cat > "$T/registry.py" <<'P'
+import hashlib, http.server, json, os, sys, threading
+fake = os.environ["FAKE"]
+blob = os.urandom(1000003); digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+open(fake + "/blob", "wb").write(blob)
+seen, lock = {}, threading.Lock()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def send(self, code, body=b"", **h):
+        self.send_response(code)
+        for k, v in h.items(): self.send_header(k.replace("_", "-"), v)
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_GET(self):
+        me = "http://127.0.0.1:%d" % self.server.server_port
+        if self.path.startswith("/token"): return self.send(200, b'{"token":"good"}')
+        if self.path.startswith("/files"):
+            if self.headers.get("Authorization"): return self.send(400)
+            a, b = map(int, self.headers["Range"][6:].split("-")); part = blob[a:b + 1]
+            open(fake + "/asked", "a").write("%d\n" % a)
+            with lock: seen[a] = n = seen.get(a, 0) + 1
+            if os.path.exists(fake + "/dead") and a >= 500000 or n == 1 and a % 3 == 0:
+                self.send_response(206); self.send_header("Content-Length", str(len(part))); self.end_headers()
+                self.wfile.write(part[:100]); self.close_connection = True; return
+            return self.send(206, part)
+        if self.headers.get("Authorization") != "Bearer good":
+            return self.send(401, WWW_Authenticate='Bearer realm="%s/token",service="s"' % me)
+        if "/blobs/" in self.path: return self.send(307, Location=me + "/files")
+        if self.path.endswith("/manifests/latest"):
+            return self.send(200, json.dumps({"manifests": [{"digest": "sha256:arm", "platform": {"os": "linux", "architecture": "arm64"}},
+                {"digest": "sha256:amd", "platform": {"os": "linux", "architecture": "amd64"}}]}).encode())
+        if self.path.endswith("/manifests/sha256:amd"):
+            return self.send(200, json.dumps({"layers": [{"digest": digest, "size": len(blob)}]}).encode())
+        self.send(404)
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(fake + "/port.tmp", "w").write(str(s.server_port)); os.rename(fake + "/port.tmp", fake + "/port"); s.serve_forever()
+P
+rm -f "$FAKE/port"; python3 "$T/registry.py" 2>/dev/null & reg=$!
+for _ in $(seq 50); do [ -f "$FAKE/port" ] && break; sleep 0.1; done
+img=127.0.0.1:$(cat "$FAKE/port")/lab/win
+get() { EDEN_FETCH_PIECE=50000 EDEN_FETCH_TRIES=${TRIES:-3} python3 "$ROOT/lib/fetch_layers.py" "$img${REF:-}" "$T/dl"; }
+got() { get > "$T/list" && cmp "$(cut -d' ' -f3 "$T/list")" "$FAKE/blob"; }
+touch "$FAKE/dead"; TRIES=2; t "download: stops when the line is dead" refuses "Download stopped" get
+rm "$FAKE/dead" "$FAKE/asked"; TRIES=3; t "download: whole and correct after drops" got
+t "download: continued, not started again" test "$(sort -u "$FAKE/asked" | wc -l)" -lt 21
+REF=:nope; get >/dev/null 2>&1; t "download: unknown image is left to containerd" eq $? 2; REF=''
+kill $reg
+
+# The daily refresh of the package lists must not hold up setup or teardown
+f=$T/free; mkdir -p "$f"; for c in systemctl dnf; do printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n' $c "$f" > "$f/$c"; chmod +x "$f/$c"; done
+freed() { : > "$f/calls"; PATH=$f:$PATH bash -c 'source "$1/lib/common.sh"; source "$1/lib/os.sh"; OS_FAMILY=rhel; mirror_options() { :; }; rm() { :; }; '"$1" _ "$ROOT"; head -1 "$f/calls" | grep -q '^systemctl stop dnf-makecache.service' && grep -q '^dnf ' "$f/calls"; }
+t "package refresh stopped before installing" freed '_dnf install -y x'
+t "package refresh stopped before removing Kubernetes" freed remove_kubernetes_packages
+t "package refresh stopped before removing containerd" freed 'remove_containerd_package present'
+
+t "scripts parse" bash -c 'cd "$1"; for f in setup.sh teardown.sh lib/*.sh install/*.sh network/*.sh lab/*.sh cluster/*.sh; do bash -n "$f" || exit 1; done' _ "$ROOT"
 echo "$pass passed, $failed failed"; [ "$failed" = 0 ]

@@ -1,11 +1,12 @@
-# EDEN: network labs for a whole class, from one server
+# EDEN: network labs for a whole class, from your own servers
 
-EDEN gives every student a private Windows VM with Huawei eNSP installed. Students connect over Remote Desktop (RDP) and need nothing on their laptop except an RDP client. One server runs everything, using Kubernetes, KubeVirt and Cilium.
+EDEN gives every student a private Windows VM with Huawei eNSP installed. Students connect over Remote Desktop (RDP) and need nothing on their laptop except an RDP client. One server is enough, and you can add more when you need more seats. It uses Kubernetes, KubeVirt and Cilium.
 
 A lab is a small settings file. You create it, apply it, and delete it after class. Every VM starts from the same image and **resets to it whenever it stops**.
 
 - [What you need](#what-you-need)
 - [Quick start](#quick-start)
+- [Adding more servers](#adding-more-servers)
 - [Running a class](#running-a-class)
 - [Choosing how students connect](#choosing-how-students-connect)
 - [Changing a lab](#changing-a-lab)
@@ -54,7 +55,7 @@ lab/apply.sh ensp-lab  # start it
 
 ### The Windows image
 
-The image is about 21 GB and holds one file, the Windows disk with eNSP installed. Setup downloads it once, in several pieces at a time, and marks it so Kubernetes never deletes it. Every seat on the server shares that one copy.
+The image is about 10 GB and holds one file, the Windows disk with eNSP installed. Setup starts the download first and installs the rest meanwhile. It downloads the image once, in small pieces, so after a dropped connection it carries on where it stopped. It marks the image so Kubernetes never deletes it. Every seat on the server shares that one copy.
 
 To set up another server without downloading it again, save it to a file on a server that has it:
 
@@ -67,6 +68,66 @@ Copy the file over, then run setup with it:
 ```bash
 ./setup.sh --image-file /path/to/aiden-image.tar
 ```
+
+## Adding more servers
+
+The server you ran `setup.sh` on is the **main server**. It manages the cluster and also runs seats. Every server you add is a **worker**, which only runs seats. You keep using the same lab commands on the main server, and new seats are spread over all of them.
+
+Each worker needs the same as the main server (see [What you need](#what-you-need)), plus:
+
+- the same local network as the main server, and a fixed address outside the seat address pool
+- its own host name
+
+openEuler and Ubuntu servers can be mixed. The main server signs in to workers with an SSH key, so set that up once per worker:
+
+```bash
+[ -f ~/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519
+ssh-copy-id root@10.1.1.30
+```
+
+Ubuntu does not let root sign in with a password. Use another user there, such as `ubuntu@10.1.1.30`. That user needs `sudo` without a password.
+
+Then, on the main server:
+
+```bash
+cluster/add-worker.sh 10.1.1.30 --check   # test the worker, do not add it
+cluster/add-worker.sh 10.1.1.30
+```
+
+If a step fails, run it again and it carries on.
+
+To install everything at once, list the workers when you set up the main server:
+
+```bash
+./setup.sh --workers 10.1.1.30,10.1.1.31
+```
+
+This is faster, because the workers are prepared at the same time as the main server. A worker that still uses cgroup v1 has to restart once. Setup asks before it restarts one, or pass `--reboot-workers` to allow it in advance.
+
+**The Windows image is downloaded from the internet only once.** The main server sends its copy to each worker over your network and checks that it arrived intact. It also marks the copy so Kubernetes never deletes it. A worker gets no seats until then. After changing the image on the main server, run `cluster/sync-image.sh` to update the workers. This covers the image in `versions.env`. If a lab uses a different `IMAGE`, each server downloads that one itself.
+
+**Removing a worker** lists the seats running on it, moves them off, and restores that server's settings. Those seats start again, fresh, on another server if there is room:
+
+```bash
+cluster/remove-worker.sh worker-1
+cluster/remove-worker.sh worker-1 --gone   # the server is broken or already gone
+```
+
+### If a server fails
+
+**A worker.** Its seats stay down until the worker is back, or until you say it is gone. Kubernetes cannot tell a dead server from an unplugged network cable, and it will not risk running the same seat twice. Make sure the worker is really switched off, then run:
+
+```bash
+cluster/remove-worker.sh worker-1 --gone
+```
+
+Its seats start again, fresh, on other servers with room, and keep their addresses. Once the worker is repaired and switched on, `cluster/add-worker.sh` puts it back without copying the image again.
+
+Some seats on the other servers can also stop answering for up to a minute, until another server takes over their addresses.
+
+**The main server.** Seats on workers keep running, but you cannot start or change labs until it is back. With `nodeport`, students can connect to a worker's address instead, using the same port. With `l2`, many or all seats cannot be reached until then. Seats that ran on the main server start again, fresh.
+
+**All servers,** as in a power cut. Everything comes back by itself, with fresh seats.
 
 ## Running a class
 
@@ -192,21 +253,25 @@ hubble observe --namespace eden-ccna-monday --follow
 
 ## Script reference
 
-Every script has `--help`. Run them as root.
+Every script has `--help`. Run them as root on the main server.
 
 | Script | What it does |
 |---|---|
 | `setup.sh` | Runs the four install steps, then offers to set up `l2` |
 | `install/01-prepare-host.sh` | Checks and prepares the server, installs containerd |
-| `install/02-install-kubernetes.sh` | Creates the single-node cluster, without kube-proxy |
+| `install/02-install-kubernetes.sh` | Creates the cluster, without kube-proxy |
 | `install/03-install-cilium.sh` | Installs Cilium, Hubble (CLI and UI) and L2 announcements. On an existing Cilium, turns on only what is missing. |
 | `install/04-install-kubevirt.sh` | Installs KubeVirt and virtctl, downloads the Windows image |
+| `cluster/add-worker.sh` | Adds a server for more seats |
+| `cluster/prepare-workers.sh` | Prepares new workers all at once. `setup.sh` runs it for you |
+| `cluster/remove-worker.sh` | Takes a worker out and restores its settings |
+| `cluster/sync-image.sh` | Sends the main server's Windows image to every worker |
 | `network/configure-l2.sh` | Sets the LAN addresses seats may use. `--show` lists them. |
 | `lab/create.sh` | Writes a lab's settings and manifests |
 | `lab/apply.sh` | Starts or updates a lab |
-| `lab/status.sh` | Shows seats, addresses and RDP state |
+| `lab/status.sh` | Shows seats, addresses, RDP state and which server each seat is on |
 | `lab/delete.sh` | Deletes a lab. `--purge` also deletes its settings. |
-| `teardown.sh` | Removes everything `setup.sh` added |
+| `teardown.sh` | Removes everything `setup.sh` added, workers included |
 | `tests/run.sh` | Tests the scripts' logic with a fake cluster |
 
 To run without questions, for example from automation, pass the options and `--yes`:
@@ -251,9 +316,10 @@ The Windows image is set to `:latest`, so a new download can bring a different i
 | Nested virtualization check fails | Put `options kvm_intel nested=1` (AMD: `kvm_amd`) in `/etc/modprobe.d/kvm.conf` and reboot |
 | Setup is slow or downloads time out | Check the internet line: `ping -c 50 1.1.1.1` should lose nothing. Then run `./setup.sh` again; it carries on where it stopped. |
 | Every new connection takes 15 seconds | Your router may not answer IPv6 lookups. Point the server at another DNS server, such as `1.1.1.1`. |
-| `dnf` is very slow on openEuler | Use a nearer mirror from [openeuler.org/en/mirror/list](https://www.openeuler.org/en/mirror/list/) in `/etc/yum.repos.d/openEuler.repo` |
+| `dnf` is very slow on openEuler | Setup already picks the fastest mirror for its own installs. For your own `dnf` commands, use a nearer mirror from [openeuler.org/en/mirror/list](https://www.openeuler.org/en/mirror/list/) in `/etc/yum.repos.d/openEuler.repo` |
 | "clashes with containerd.io" | Remove the distribution's own `containerd` or `docker.io` package first |
 | `kubeadm init` failed part-way | Run `kubeadm reset -f`, then `./setup.sh` again |
+| "No server has the seat image ready" | Run `install/04-install-kubevirt.sh` again. It is needed once after updating these scripts from an older version. |
 | "Only N fit" | Use fewer seats or less memory, or delete another lab. VMs outside Kubernetes also use memory. |
 | A seat is not answering | Windows may still be starting. Run `lab/status.sh NAME`, then `kubectl -n eden-NAME describe vmi seat-01` |
 | A seat never starts | `kubectl -n eden-NAME get events --sort-by=.lastTimestamp` |
@@ -268,7 +334,7 @@ The Windows image is set to `:latest`, so a new download can bring a different i
 ./teardown.sh
 ```
 
-This deletes the cluster and **every lab**. It asks you to type the server's name first, and refuses to run on a cluster that `setup.sh` did not build. Containerd stays if it was there before, or if Docker uses it. Reboot afterwards.
+This deletes the cluster and **every lab**, and cleans the workers too. It asks you to type the server's name first, and refuses to run on a cluster that `setup.sh` did not build. Containerd stays if it was there before, or if Docker uses it. Reboot afterwards.
 
 ## Security
 
@@ -282,10 +348,10 @@ This deletes the cluster and **every lab**. It asks you to type the server's nam
 ```
 setup.sh  teardown.sh  versions.env
 install/   the four setup steps
+cluster/   add and remove workers
 network/   LAN addresses for seats
 lab/       create, apply, status, delete
 labs/      your labs (created by lab/create.sh)
 lib/       shared code
 tests/     logic tests
-parked/    multi-node scripts, on hold and not part of this guide
 ```

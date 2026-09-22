@@ -43,6 +43,8 @@ NODE_IP=$(node_ip)
 NODE_CIDR=$(ip -o -4 addr show dev "$IFACE" 2>/dev/null | awk '{print $4; exit}')
 [ -n "$NODE_CIDR" ] || die "Interface $IFACE has no IPv4 address."
 
+NODE_IPS=$(kubectl get nodes -o json | jq -r '.items[].status.addresses[]|select(.type=="InternalIP" and (.address|contains(":")|not)).address')
+
 check_spec() {
   local net_lo net_hi bad=0 ip gw
   l2_parse "$1" || return 1
@@ -51,9 +53,9 @@ check_spec() {
     warn "$(int2ip "$L2_FIRST") - $(int2ip "$L2_LAST") must sit inside this server's network, $(int2ip "$net_lo")/${NODE_CIDR#*/}."; return 1
   fi
   gw=$(ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i=="via") print $(i+1)}')
-  for ip in $gw $(ip -o -4 addr show | awk '{sub("/.*","",$4); print $4}'); do
+  for ip in $gw $(ip -o -4 addr show | awk '{sub("/.*","",$4); print $4}') $NODE_IPS; do
     ip2=$(ip2int "$ip")
-    if [ "$ip2" -ge "$L2_FIRST" ] && [ "$ip2" -le "$L2_LAST" ]; then warn "The range includes $ip, which is this server or its router."; bad=1; fi
+    if [ "$ip2" -ge "$L2_FIRST" ] && [ "$ip2" -le "$L2_LAST" ]; then warn "The range includes $ip, which is a server in this cluster or the router."; bad=1; fi
   done
   return $bad
 }
@@ -121,7 +123,7 @@ spec:
     matchLabels:
       $L2_LABEL_KEY: "$L2_LABEL_VALUE"
   interfaces:
-  - ^${IFACE//./\\.}\$
+$(l2_interfaces "$IFACE" | while read -r i; do echo "  - $(l2_iface_regex "$i")"; done)
   loadBalancerIPs: true
   externalIPs: false
 Y

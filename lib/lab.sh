@@ -94,6 +94,15 @@ spec:
         eden/seat: $1
     spec:
       evictionStrategy: None
+      nodeSelector:
+        eden/image-ready: "true"
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            eden/lab: $LAB_NAME
       domain:
         cpu:
           cores: $CORES
@@ -174,8 +183,9 @@ used_nodeports() { # NODEPORT NAMESPACE/NAME
 
 # How many more seats fit: prints a number, then the reason on the next line
 seat_capacity() { # MiB per seat
-  local by_k8s host nip
-  by_k8s=$( { kubectl get nodes -o json; kubectl get pods -A -o json; } | jq -s -r --argjson need "$1" '
+  local rows ip n total=0 host mine why="memory and pods Kubernetes can still hand out"
+  # One line per server that is open for seats: ADDRESS SEATS
+  rows=$( { kubectl get nodes -o json; kubectl get pods -A -o json; } | jq -s -r --argjson need "$1" '
     def mib: tostring | if test("Ki$") then (.[:-2]|tonumber)/1024 elif test("Mi$") then .[:-2]|tonumber
       elif test("Gi$") then (.[:-2]|tonumber)*1024 elif test("Ti$") then (.[:-2]|tonumber)*1048576
       elif test("k$") then (.[:-1]|tonumber)/1048.576 elif test("M$") then (.[:-1]|tonumber)/1.048576
@@ -183,17 +193,22 @@ seat_capacity() { # MiB per seat
       else tonumber/1048576 end;
     .[1].items as $pods | [ .[0].items[]
       | select(.spec.unschedulable != true)
+      | select(.metadata.labels["eden/image-ready"] == "true")
       | select([.spec.taints[]?|select(.effect=="NoSchedule" or .effect=="NoExecute")]|length==0)
-      | . as $n | [$pods[]|select(.spec.nodeName==$n.metadata.name and .status.phase!="Succeeded" and .status.phase!="Failed")] as $p
+      | . as $n | ([.status.addresses[]|select(.type=="InternalIP").address][0]) as $ip | [$pods[]|select(.spec.nodeName==$n.metadata.name and .status.phase!="Succeeded" and .status.phase!="Failed")] as $p
       | ([$p[].spec.containers[].resources.requests.memory // "0"|mib]|add // 0) as $used
       | [ (((.status.allocatable.memory|mib) - $used) / $need | floor), ((.status.allocatable.pods|tonumber) - ($p|length)) ] | min
-      | if . < 0 then 0 else . end ] | add // 0')
-  nip=$(node_ip)
-  # Kubernetes cannot see memory used outside it (such as libvirt VMs), so check the host too
-  if [ -r /proc/meminfo ] && [ "$(kubectl get nodes -o json | jq '.items|length')" = 1 ] && ip -o -4 addr show 2>/dev/null | grep -F " $nip/" >/dev/null; then
-    host=$(( ($(awk '/^MemAvailable/{print int($2/1024)}' /proc/meminfo) - HOST_RESERVE_MIB) / $1 ))
-    if [ "$host" -lt 0 ]; then host=0; fi
-    if [ "$host" -lt "$by_k8s" ]; then printf '%s\n%s\n' "$host" "memory free on the server"; return; fi
-  fi
-  printf '%s\n%s\n' "$by_k8s" "memory and pods Kubernetes can still hand out"
+      | "\($ip) \(if . < 0 then 0 else . end)" ] | .[]')
+  if [ -z "$rows" ]; then printf '0\nno server has the seat image ready: run install/04-install-kubevirt.sh\n'; return; fi
+  mine=$(ip -o -4 addr show 2>/dev/null | awk '{sub("/.*","",$4); print $4}') || mine=''
+  while read -r ip n; do
+    # Kubernetes cannot see memory used outside it (such as libvirt VMs), so check this server's own memory too
+    if [ -r /proc/meminfo ] && grep -xF "$ip" <<<"$mine" >/dev/null; then
+      host=$(( ($(awk '/^MemAvailable/{print int($2/1024)}' /proc/meminfo) - HOST_RESERVE_MIB) / $1 ))
+      if [ "$host" -lt 0 ]; then host=0; fi
+      if [ "$host" -lt "$n" ]; then n=$host why="counting memory free on this server"; fi
+    fi
+    total=$((total + n))
+  done <<<"$rows"
+  printf '%s\n%s\n' "$total" "$why"
 }

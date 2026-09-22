@@ -57,6 +57,23 @@ l2_enabled() {
   [ "$(kubectl -n kube-system get cm cilium-config -o json 2>/dev/null | jq -r '.data["enable-l2-announcements"] // "false"')" = true ]
 }
 
+l2_iface_regex() { echo "^${1//./\\.}\$"; }
+# Every LAN interface seats' addresses are announced on: this server's, plus the ones noted for workers
+l2_interfaces() { # iface of this server
+  { echo "$1"; kubectl get nodes -o json | jq -r '.items[].metadata.annotations["eden/interface"] // empty'; } | sort -u
+}
+# Announce on a new worker's interface too, when L2 is in use
+l2_add_interface() { # iface
+  local re have
+  re=$(l2_iface_regex "$1")
+  have=$(kubectl get ciliuml2announcementpolicies.cilium.io -o json 2>/dev/null | jq -c --arg n "$L2_POLICY_NAME" '[.items[]|select(.metadata.name==$n)][0].spec.interfaces // empty') || have=''
+  [ -n "$have" ] || return 0
+  if jq -e --arg r "$re" 'index($r)' <<<"$have" >/dev/null; then return 0; fi
+  kubectl patch ciliuml2announcementpolicies.cilium.io "$L2_POLICY_NAME" --type=merge \
+    -p "$(jq -c --arg r "$re" '{spec:{interfaces:(.+[$r])}}' <<<"$have")" >/dev/null
+  info "Seat addresses are now also announced on $1"
+}
+
 # Print the addresses on stdin that something on the LAN already answers for
 l2_scan_in_use() { # iface
   xargs -r -P 32 -I{} sh -c 'arping -D -q -c 2 -w 3 -I "$1" "$2" >/dev/null 2>&1; [ $? -eq 1 ] && echo "$2"; true' _ "$1" {}

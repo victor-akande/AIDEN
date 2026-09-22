@@ -10,14 +10,16 @@ Usage: install/01-prepare-host.sh [options]
   --check              Run the checks only. Changes nothing.
   --interface NAME     Network interface Kubernetes should use
   --pod-cidr CIDR      Internal pod network (default in versions.env)
+  --worker             This server joins an existing cluster (used by cluster/add-worker.sh)
   --yes                Accept defaults, ask nothing
 U
 }
-CHECK=0 IFACE='' POD_CIDR=''
+CHECK=0 IFACE='' POD_CIDR='' WORKER=0
 while [ $# -gt 0 ]; do case $1 in
   --check) CHECK=1; shift;;
   --interface) need_value "$@"; IFACE=$2; shift 2;;
   --pod-cidr) need_value "$@"; POD_CIDR=$2; shift 2;;
+  --worker) WORKER=1; shift;;
   --yes) EDEN_YES=1; shift;;
   -h|--help) usage; exit 0;;
   *) usage >&2; die "Unknown option: $1";;
@@ -26,7 +28,8 @@ need_root
 need_cmds ip awk sed grep curl stat df
 
 CLUSTER=0
-if [ -f /etc/kubernetes/admin.conf ]; then CLUSTER=1; fi
+# A worker has kubelet.conf but no admin.conf
+if [ -f /etc/kubernetes/admin.conf ] || [ -f /etc/kubernetes/kubelet.conf ]; then CLUSTER=1; fi
 
 # ---- Settings -------------------------------------------------------------
 default_iface=$(ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
@@ -82,7 +85,7 @@ if [ "$mem_gib" -lt 7 ]; then fail "${mem_gib} GiB of memory. At least 8 GB is n
 elif [ "$mem_gib" -lt 30 ]; then warn "${mem_gib} GiB of memory only fits a couple of 8 GiB seats."
 else ok "${mem_gib} GiB of memory"; fi
 
-# The image is about 21 GB to download and needs more once unpacked
+# The image is about 10 GB to download and about as much again once unpacked
 disk_dir=/var/lib/containerd; while [ ! -d "$disk_dir" ]; do disk_dir=$(dirname "$disk_dir"); done
 disk_gib=$(( $(df -Pk "$disk_dir" | awk 'NR==2{print $4}') / 1048576 ))
 if [ "$CLUSTER" = 1 ] || [ "$disk_gib" -ge 80 ]; then ok "${disk_gib} GiB free for images and seats ($disk_dir)"
@@ -92,7 +95,10 @@ if [ "$CLUSTER" = 0 ]; then
   # All at once, because a slow link can take a while per site
   net=$(mktemp -d)
   i=0
-  for url in https://pkgs.k8s.io https://download.docker.com https://github.com https://registry-1.docker.io https://quay.io https://registry.k8s.io; do
+  urls=(https://pkgs.k8s.io https://download.docker.com https://quay.io https://registry.k8s.io)
+  # A worker gets the seat image and its scripts from the main server
+  if [ "$WORKER" = 0 ]; then urls+=(https://github.com https://registry-1.docker.io); fi
+  for url in "${urls[@]}"; do
     i=$((i+1))
     ( if curl -sS -o /dev/null --retry 1 --retry-all-errors --connect-timeout 30 --max-time 40 "$url" 2>/dev/null; then echo "ok $url"; else echo "fail $url"; fi > "$net/$i" ) &
   done
@@ -116,7 +122,8 @@ else
   done < <(ip -4 route show | awk '$1!="default" && $1 ~ /^[0-9]/ {print $1}')
   [ "$clash" = 1 ] || ok "Cluster networks do not overlap existing routes"
   if command -v ss >/dev/null; then
-    for p in 6443 2379 2380 10250 10257 10259; do
+    ports=(10250); if [ "$WORKER" = 0 ]; then ports+=(6443 2379 2380 10257 10259); fi
+    for p in "${ports[@]}"; do
       if [ -n "$(ss -Hltn "sport = :$p")" ]; then fail "Port $p is already in use."; fi
     done
   fi
@@ -198,7 +205,7 @@ if grep -q SystemdCgroup /etc/containerd/config.toml; then
 else
   sed -i -E '/runtimes\.runc\.options\][[:space:]]*$/a\            SystemdCgroup = true' /etc/containerd/config.toml
 fi
-# Download big layers in several pieces at once. The Windows image is one 21 GB
+# Download big layers in several pieces at once. The Windows image is one 10 GB
 # layer, and a single connection rarely fills the link.
 sed -i -E "/^[[:space:]]*\[plugins\.'io\.containerd\.transfer\.v1\.local'\]/,/^[[:space:]]*\[plugins\./{
   s/max_concurrent_downloads = .*/max_concurrent_downloads = 8/
@@ -208,4 +215,5 @@ grep -q 'SystemdCgroup = true' /etc/containerd/config.toml || die "Could not set
 systemctl enable containerd; systemctl restart containerd
 systemctl is-active --quiet containerd || die "containerd did not start. See: journalctl -u containerd"
 
-echo; echo "Host ready. Next: install/02-install-kubernetes.sh"
+echo; echo "Host ready."
+[ "$WORKER" = 1 ] || echo "Next: install/02-install-kubernetes.sh"
