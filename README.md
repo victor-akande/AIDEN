@@ -53,6 +53,14 @@ lab/apply.sh ensp-lab  # start it
 
 `setup.sh` turns off swap and the firewall (firewalld or ufw), sets SELinux to permissive where it is used, and records the original settings so `teardown.sh` can put them back. It is safe to run again: finished steps are skipped.
 
+### Complete examples
+
+These go from an empty server to a class at work, step by step:
+
+- [One server, 30 students, Ubuntu](docs/examples/single-server-ubuntu.md)
+- [One server, 30 students, openEuler](docs/examples/single-server-openeuler.md)
+- [Four servers, 50 students](docs/examples/multi-server.md)
+
 ### The Windows image
 
 The image is about 10 GB and holds one file, the Windows disk with eNSP installed. Setup starts the download first and installs the rest meanwhile. It downloads the image once, in small pieces, so after a dropped connection it carries on where it stopped. It marks the image so Kubernetes never deletes it. Every seat on the server shares that one copy.
@@ -353,5 +361,6 @@ network/   LAN addresses for seats
 lab/       create, apply, status, delete
 labs/      your labs (created by lab/create.sh)
 lib/       shared code
+docs/      step-by-step examples
 tests/     logic tests
 ```
