@@ -38,8 +38,17 @@ read -r NODE MID CLOCK WIFACE WIP STATE PREPARED <<<"$facts"
 [ "$WIP" != - ] || die "Could not find the network interface on $ADDR that reaches $MAIN_IP. Pass --interface."
 ok "$NODE, $WIP on $WIFACE"
 
-nodes=$(kubectl get nodes -o json)
-known=$(jq -r --arg n "$NODE" '[.items[]|select(.metadata.name==$n)|.status.addresses[]|select(.type=="InternalIP").address][0] // empty' <<<"$nodes")
+look() {
+  nodes=$(kubectl get nodes -o json)
+  known=$(jq -r --arg n "$NODE" '[.items[]|select(.metadata.name==$n)|.status.addresses[]|select(.type=="InternalIP").address][0] // empty' <<<"$nodes")
+}
+look
+# A repaired worker of this cluster reports back by itself, but not in the first seconds after it is switched on
+if [ -z "$known" ] && [ "$STATE" = joined ] && on_worker "$T" cat /etc/kubernetes/pki/ca.crt </dev/null 2>/dev/null | cmp -s - "${EDEN_CA:-/etc/kubernetes/pki/ca.crt}"; then
+  info "$NODE was in this cluster before. Waiting for it to report back."
+  for _ in $(seq 60); do sleep "${EDEN_POLL:-2}"; look; if [ -n "$known" ]; then break; fi; done
+  [ -n "$known" ] || die "$NODE did not report back. On $NODE, look at: systemctl status kubelet    then run this again."
+fi
 if [ -n "$known" ] && [ "$known" != "$WIP" ]; then die "The cluster already has a server called '$NODE' ($known). Give this one another name: hostnamectl set-hostname NAME"; fi
 if [ -z "$known" ]; then
   [ "$STATE" = new ] || die "$NODE already belongs to a Kubernetes cluster. Remove it from there first."

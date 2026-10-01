@@ -208,6 +208,7 @@ case $c in
   *"images ls"*) echo 'REF TYPE DIGEST'; echo "docker.io/victhedev/aiden:latest x $(cat "$FAKE/worker-image" 2>/dev/null)";;
   *"images import"*) cat >/dev/null; cat "$FAKE/lands-as" > "$FAKE/worker-image";;
   *--join*) cat > "$FAKE/joined";;
+  *ca.crt*) cat "$FAKE/worker-ca" 2>/dev/null;;
   *hostname*) echo w1;;
   *tar*|*teardown*) cat > "$FAKE/last-input";;
 esac
@@ -272,6 +273,12 @@ fresh; facts w1 mid-main; t "cloned machine ID" refuses "same machine ID" add
 fresh; facts w1 mid-w 500; t "clock wrong" refuses "clocks differ" add
 fresh; facts w1 mid-w 0 192.0.2.13; t "worker address inside the seat pool" refuses "inside the address pool" add
 fresh; facts w1 mid-w 0 192.0.2.2 joined; t "worker of another cluster" refuses "already belongs to a Kubernetes cluster" add
+echo ours > "$FAKE/our-ca"; echo theirs > "$FAKE/worker-ca"; export EDEN_CA=$FAKE/our-ca
+t "worker with another cluster's certificate" refuses "already belongs to a Kubernetes cluster" add
+echo ours > "$FAKE/worker-ca"; ( sleep 1; nodes "$main" "$(wk w1)" ) &
+t "repaired worker is waited for" says "already in the cluster" add
+fresh; facts w1 mid-w 0 192.0.2.2 joined; t "repaired worker that stays away" refuses "did not report back" add
+unset EDEN_CA; rm -f "$FAKE/worker-ca"
 fresh; echo 172.16.0.0/24 > "$FAKE/podnet"; t "pod network too small" refuses "only has room for 1 server" add
 fresh; facts m1 mid-main 0 192.0.2.1; t "adding itself" refuses "is this server" add
 t "refused servers never join" test ! -e "$FAKE/joined"
