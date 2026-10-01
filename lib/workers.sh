@@ -101,8 +101,11 @@ send_scripts() { # TARGET KUBERNETES_VERSION
   local d; d=$(mktemp -d)
   cp -r "$EDEN_ROOT/install" "$EDEN_ROOT/lib" "$EDEN_ROOT/teardown.sh" "$EDEN_ROOT/versions.env" "$d/"
   sed -i "s/^K8S_VERSION=.*/K8S_VERSION=$2/" "$d/versions.env"
+  # A minimal openEuler has no tar yet, but always has python3 (dnf needs it)
   # shellcheck disable=SC2016
-  tar -C "$d" -cz . | on_worker "$1" bash -c 'umask 077; mkdir -p "$1" && tar -xz --no-same-owner -C "$1"' _ "$WORKER_DIR" || { rm -rf "$d"; return 1; }
+  tar -C "$d" -cz . | on_worker "$1" bash -c 'umask 077; mkdir -p "$1" || exit
+    if command -v tar >/dev/null; then exec tar -xz --no-same-owner -C "$1"; fi
+    exec python3 -c "import sys,tarfile; tarfile.open(fileobj=sys.stdin.buffer, mode=\"r|gz\").extractall(sys.argv[1])" "$1"' _ "$WORKER_DIR" || { rm -rf "$d"; return 1; }
   rm -rf "$d"
 }
 # Remove Kubernetes from a worker and restore its settings
