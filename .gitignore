@@ -11,3 +11,4 @@
 /labs/*
 !/labs/.gitkeep
 /network/generated/
+/settings.env

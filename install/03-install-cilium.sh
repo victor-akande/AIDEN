@@ -3,6 +3,7 @@
 # or switch on whichever of these an existing Cilium is missing.
 set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
+source "$EDEN_ROOT/lib/cluster.sh"
 
 usage() { cat <<'U'
 Usage: install/03-install-cilium.sh [options]
@@ -63,9 +64,20 @@ if exists ds/cilium; then
     cilium status --wait --wait-duration 10m
   fi
 else
+  cni=$(cluster_cni)
+  if [ -n "$cni" ]; then
+    step "This cluster already has a network plugin ($cni)"
+    info "It stays as it is, and seats work with it: students connect to the server's address, with one port per seat."
+    warn "LAN addresses for seats (l2) are not available. Only Cilium offers them, and changing the plugin of a running cluster is not safe."
+    exit 0
+  fi
   if [ "$CHECK" = 1 ]; then echo "Cilium is not installed."; exit 0; fi
-  other=$(find /etc/cni/net.d -maxdepth 1 -name '*.conf*' ! -name '*cilium*' 2>/dev/null | head -1 || true)
-  [ -z "$other" ] || die "Another network plugin is configured ($other). Remove it before installing Cilium."
+  while read -r other; do
+    [ -n "$other" ] || continue
+    [ -f "$EDEN_STATE_DIR/original.env" ] || die "Another network plugin is configured ($other). Remove it before installing Cilium."
+    # setup.sh made this cluster and no plugin runs in it, so the file is from a cluster this server was in before
+    mv "$other" "$other.eden-old"; info "Set aside a setting from an earlier cluster: $other.eden-old"
+  done <<<"$(find /etc/cni/net.d -maxdepth 1 -name '*.conf*' ! -name '*cilium*' ! -name '*.eden-old' 2>/dev/null || true)"
   ! exists ds/kube-proxy || die "kube-proxy is running. This script expects a cluster made by install/02-install-kubernetes.sh."
   install_clis
   step "Installing Cilium $CILIUM_VERSION"

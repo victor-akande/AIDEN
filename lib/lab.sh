@@ -8,7 +8,9 @@ HOST_RESERVE_MIB=4096      # Kept free for the server itself
 
 valid_lab_name() {
   if [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]; then return 0; fi
-  warn "Use 1 to 40 lowercase letters, digits or hyphens, for example ccna-monday."; return 1
+  local better
+  better=$(tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9]+/-/g; s/^-+//' | cut -c1-40 | sed -E 's/-+$//')
+  warn "Use 1 to 40 lowercase letters, digits or hyphens, for example ${better:-ccna-monday}."; return 1
 }
 valid_seats() { if [[ "$1" =~ ^[1-9][0-9]{0,2}$ ]]; then return 0; fi; warn "Seats must be a number from 1 to 999."; return 1; }
 valid_cores() { if [[ "$1" =~ ^[1-9][0-9]?$ ]]; then return 0; fi; warn "Cores must be a number from 1 to 99."; return 1; }
@@ -21,7 +23,10 @@ valid_memory() {
   warn "Memory must look like 8Gi or 6144Mi, and be at least 2Gi."; return 1
 }
 valid_access() { case $1 in nodeport|l2) return 0;; esac; warn "Type nodeport or l2."; return 1; }
-valid_nodeport() { if [[ "$1" =~ ^3[0-9]{4}$ ]] && [ "$1" -le 32767 ]; then return 0; fi; warn "The port must be from 30000 to 32767."; return 1; }
+# Most clusters use 30000 to 32767. nodeport_range reads what this one uses.
+NODEPORT_MIN=30000 NODEPORT_MAX=32767
+nodeport_range() { read -r NODEPORT_MIN NODEPORT_MAX <<<"$(cluster_nodeports)"; }
+valid_nodeport() { if [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -ge "$NODEPORT_MIN" ] && [ "$1" -le "$NODEPORT_MAX" ]; then return 0; fi; warn "The port must be from $NODEPORT_MIN to $NODEPORT_MAX."; return 1; }
 valid_ip_or_empty() { if [ -z "$1" ] || valid_ip "$1"; then return 0; fi; warn "'$1' is not an IP address."; return 1; }
 mem_mib() { case $1 in *Gi) echo $(( ${1%Gi} * 1024 ));; *Mi) echo "${1%Mi}";; esac; }
 seat_name() { printf 'seat-%02d' "$1"; }
@@ -71,6 +76,8 @@ metadata:
   name: $NS
   labels:
     eden/lab: $LAB_NAME
+    # Some clusters refuse virtual machines unless the namespace says this
+    pod-security.kubernetes.io/enforce: privileged
 Y
 }
 _vm_body() { # seat hash

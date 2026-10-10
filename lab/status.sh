@@ -4,6 +4,7 @@ set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 source "$EDEN_ROOT/lib/l2.sh"
 source "$EDEN_ROOT/lib/lab.sh"
+source "$EDEN_ROOT/lib/image.sh"
 case ${1:-} in -h|--help) echo "Usage: lab/status.sh [NAME]   (no name: every lab)"; exit 0;; esac
 use_cluster; need_cmds python3
 
@@ -33,5 +34,7 @@ for LAB_NAME in $labs; do
     [ -n "$s" ] || continue
     printf '  %-10s %-22s %-22s %-10s %s\n' "$s" "$state" "${addr[$s]:-none}" "${rdp[$s]:--}" "${where[$s]:--}"
   done <<<"$(kubectl -n "$NS" get vm -o json | jq -r '.items|sort_by(.metadata.name)[]|"\(.metadata.name)|\(.status.printableStatus//"Unknown")"')"
+  older=$(old_seats "$NS" | awk '{print $2}' | tr '\n' ' ')
+  [ -z "$older" ] || echo "  Running an older copy of the image: $older(update: lab/apply.sh $LAB_NAME --recreate)"
   unset addr rdp where
 done

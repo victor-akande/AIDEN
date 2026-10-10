@@ -4,6 +4,8 @@ set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 source "$EDEN_ROOT/lib/os.sh"
 source "$EDEN_ROOT/lib/workers.sh"
+source "$EDEN_ROOT/lib/firewall.sh"
+source "$EDEN_ROOT/lib/storage.sh"
 
 usage() { cat <<'U'
 Usage: ./teardown.sh [options]
@@ -27,7 +29,7 @@ if [ "$OWN" = 1 ]; then load_env "$EDEN_STATE_DIR/original.env" ORIG_SELINUX_RUN
 KEEP_CONTAINERD=0
 if [ "$ORIG_CONTAINERD" = present ] || [ -n "$(pkg_version docker-ce)" ]; then KEEP_CONTAINERD=1; fi
 
-host=$(hostname) others=''
+host=$(uname -n) others=''
 echo "${_R}${_B}This erases the Kubernetes cluster on $host.${_N}"
 echo "  - Every lab, VM and Kubernetes setting is deleted. This cannot be undone."
 echo "  - Kubernetes packages, network settings and tools added by setup are removed."
@@ -64,6 +66,7 @@ if [ -e /opt/cni/bin/cilium-cni ]; then ln -sf "$(type -P true)" /opt/cni/bin/ci
 if command -v kubeadm >/dev/null; then kubeadm reset -f --cri-socket=unix:///run/containerd/containerd.sock || warn "kubeadm reset reported problems; continuing."; fi
 
 step "Removing network settings"
+fw_remove || warn "Could not remove the firewall rules. See: network/open-firewall.sh --remove"
 for l in $(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(cilium_.+|lxc.+)$' || true); do ip link delete "$l" 2>/dev/null || true; done
 rm -rf /sys/fs/bpf/cilium /sys/fs/bpf/tc/globals/cilium_* /run/cilium 2>/dev/null || true
 # Drop only Kubernetes and Cilium rules; libvirt, Docker and your own rules stay
@@ -80,10 +83,12 @@ if [ -f "$EDEN_STATE_DIR/kubeconfigs" ]; then
 fi
 remove_kubernetes_packages
 rm -f /etc/sysconfig/kubelet /etc/default/kubelet
+storage_release kubelet
 rm -rf /etc/kubernetes /var/lib/etcd /var/lib/kubelet /var/log/pods /var/log/containers
 if [ "$KEEP_CONTAINERD" = 0 ]; then
   systemctl disable --now containerd 2>/dev/null || true
   remove_containerd_package "$ORIG_DOCKER_REPO"
+  storage_release containerd
   rm -rf /etc/containerd /var/lib/containerd
 elif [ -f "$EDEN_STATE_DIR/containerd-config.orig" ]; then
   cp -a "$EDEN_STATE_DIR/containerd-config.orig" /etc/containerd/config.toml; systemctl restart containerd || warn "containerd did not restart."

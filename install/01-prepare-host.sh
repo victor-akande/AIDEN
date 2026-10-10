@@ -4,21 +4,29 @@
 set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 source "$EDEN_ROOT/lib/os.sh"
+source "$EDEN_ROOT/lib/firewall.sh"
+source "$EDEN_ROOT/lib/storage.sh"
 
 usage() { cat <<'U'
 Usage: install/01-prepare-host.sh [options]
   --check              Run the checks only. Changes nothing.
   --interface NAME     Network interface Kubernetes should use
   --pod-cidr CIDR      Internal pod network (default in versions.env)
+  --storage FOLDER     Disk or folder for the Windows image and the seats' disks
+  --firewall-off       Turn the firewall off instead of opening it for the cluster
   --worker             This server joins an existing cluster (used by cluster/add-worker.sh)
+  --nodes LIST         Addresses of the cluster's other servers, for the firewall (used by cluster/add-worker.sh)
   --yes                Accept defaults, ask nothing
 U
 }
-CHECK=0 IFACE='' POD_CIDR='' WORKER=0
+CHECK=0 IFACE='' POD_CIDR='' WORKER=0 STORAGE_ANSWER='' FW_OFF=0 NODES=''
 while [ $# -gt 0 ]; do case $1 in
   --check) CHECK=1; shift;;
   --interface) need_value "$@"; IFACE=$2; shift 2;;
   --pod-cidr) need_value "$@"; POD_CIDR=$2; shift 2;;
+  --storage) need_value "$@"; STORAGE_ANSWER=$2; shift 2;;
+  --firewall-off) FW_OFF=1; shift;;
+  --nodes) need_value "$@"; NODES=${2//,/ }; shift 2;;
   --worker) WORKER=1; shift;;
   --yes) EDEN_YES=1; shift;;
   -h|--help) usage; exit 0;;
@@ -53,6 +61,11 @@ else
 fi
 valid_iface "$IFACE" || die "Choose a valid interface."
 valid_pod_cidr "$POD_CIDR" || die "Choose a valid pod network."
+for n in $NODES; do valid_ip "$n" || die "'$n' is not an address."; done
+STORAGE=''
+if [ "$CLUSTER" = 0 ]; then
+  if [ "$CHECK" = 0 ] || [ -n "$STORAGE_ANSWER" ]; then choose_storage "$STORAGE_ANSWER"; fi
+fi
 NODE_IP=$(ip -o -4 addr show dev "$IFACE" | awk '{sub("/.*","",$4); print $4; exit}')
 
 # ---- Checks ---------------------------------------------------------------
@@ -86,10 +99,24 @@ elif [ "$mem_gib" -lt 30 ]; then warn "${mem_gib} GiB of memory only fits a coup
 else ok "${mem_gib} GiB of memory"; fi
 
 # The image is about 10 GB to download and about as much again once unpacked
-disk_dir=/var/lib/containerd; while [ ! -d "$disk_dir" ]; do disk_dir=$(dirname "$disk_dir"); done
-disk_gib=$(( $(df -Pk "$disk_dir" | awk 'NR==2{print $4}') / 1048576 ))
-if [ "$CLUSTER" = 1 ] || [ "$disk_gib" -ge 80 ]; then ok "${disk_gib} GiB free for images and seats ($disk_dir)"
-else fail "Only ${disk_gib} GiB free on $disk_dir. At least 80 GiB is needed."; fi
+disk_dir=$(_near "${STORAGE:-/var/lib/containerd}"); disk_gib=$(free_gib "$disk_dir")
+if [ "$CLUSTER" = 1 ] || [ "$disk_gib" -ge "$STORAGE_MIN_GIB" ]; then ok "${disk_gib} GiB free for images and seats (${STORAGE:-$disk_dir})"
+else
+  other=$(storage_disks | awk -v m="$STORAGE_MIN_GIB" '$1>=m{print $2; exit}')
+  if [ -z "$other" ]; then fail "Only ${disk_gib} GiB free on $disk_dir. At least $STORAGE_MIN_GIB GiB is needed."
+  elif storage_empty /var/lib/containerd && storage_empty /var/lib/kubelet; then
+    if [ "$CHECK" = 1 ]; then warn "Only ${disk_gib} GiB free on $disk_dir. Setup will suggest $other, which has room."
+    else fail "Only ${disk_gib} GiB free on $disk_dir. Choose $other, which has room: --storage $other"; fi
+  else
+    fail "Only ${disk_gib} GiB free on $disk_dir, and it is already in use (by Docker?). Move it to $other first:"
+    storage_move_steps "$other" | sed 's/^/          /'
+  fi
+fi
+# The scripts keep the firewall on. Without its rules, pods cannot even reach Kubernetes.
+case $(active_firewall) in
+  '') ok "No firewall is on";;
+  *) ok "The firewall ($(active_firewall)) will be $([ "$FW_OFF" = 1 ] && echo "turned off" || echo "opened for the cluster and Remote Desktop, and stays on")";;
+esac
 
 if [ "$CLUSTER" = 0 ]; then
   # All at once, because a slow link can take a while per site
@@ -141,7 +168,11 @@ if [ "$CLUSTER" = 1 ]; then echo; echo "Host already prepared; leaving it alone.
 
 # ---- Changes --------------------------------------------------------------
 echo
-echo "This will turn off swap and the firewall, set SELinux (if used) to permissive, and install containerd."
+fw=$(active_firewall)
+echo "This will turn off swap, set SELinux (if used) to permissive, and install containerd."
+if [ -n "$fw" ] && [ "$FW_OFF" = 1 ]; then echo "It turns the firewall ($fw) off."
+elif [ -n "$fw" ]; then echo "The firewall ($fw) stays on. It will allow the cluster's own traffic, and Remote Desktop to the seats."; fi
+[ -z "$STORAGE" ] || echo "The Windows image and the seats' disks go to $STORAGE."
 confirm "Prepare this machine?" || die "Stopped. Nothing was changed."
 
 mkdir -p "$EDEN_STATE_DIR"; chmod 700 "$EDEN_STATE_DIR"
@@ -159,6 +190,8 @@ if [ ! -f "$EDEN_STATE_DIR/original.env" ]; then
 fi
 printf 'NODE_IFACE=%s\nNODE_IP=%s\nPOD_CIDR=%s\n' "$IFACE" "$NODE_IP" "$POD_CIDR" > "$EDEN_STATE_DIR/install.env"
 
+if [ -n "$STORAGE" ]; then step "Storage in $STORAGE"; storage_use "$STORAGE"; ok "/var/lib/containerd and /var/lib/kubelet are kept there"; fi
+
 step "Turning off swap"
 swapoff -a
 # Tag the lines so teardown restores exactly these
@@ -168,14 +201,17 @@ if [ "$(systemctl is-enabled swap.target 2>/dev/null)" != masked ]; then
   touch "$EDEN_STATE_DIR/swap-masked"; systemctl mask swap.target
 fi
 
-step "Firewall off, SELinux permissive"
+step "Firewall and SELinux"
 setenforce 0 2>/dev/null || true
 if [ -f /etc/selinux/config ]; then sed -i 's/^SELINUX=enforcing$/SELINUX=permissive/' /etc/selinux/config; fi
-case $(active_firewall) in
-  firewalld) systemctl disable --now firewalld;;
-  ufw) ufw disable;;
-  *) systemctl disable firewalld 2>/dev/null || true;;
-esac
+if [ "$FW_OFF" = 1 ]; then
+  case $fw in firewalld) systemctl disable --now firewalld;; ufw) ufw disable;; esac
+elif [ -n "$fw" ]; then
+  fw_apply "$(fw_commands "$NODE_IP $NODES" "$POD_CIDR" "$SERVICE_CIDR")" || die "Could not open the firewall. To install without it: --firewall-off"
+  ok "$fw lets the cluster and Remote Desktop through"
+fi
+# One that is installed but not running would start at the next boot, without these rules
+if [ "$fw" != firewalld ]; then systemctl disable firewalld 2>/dev/null || true; fi
 
 step "Kernel modules and forwarding"
 printf 'overlay\nbr_netfilter\n' > /etc/modules-load.d/k8s.conf

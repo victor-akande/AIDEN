@@ -4,11 +4,15 @@ set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 source "$EDEN_ROOT/lib/l2.sh"
 source "$EDEN_ROOT/lib/lab.sh"
+source "$EDEN_ROOT/lib/cluster.sh"
+source "$EDEN_ROOT/lib/image.sh"
+source "$EDEN_ROOT/lib/os.sh"
+source "$EDEN_ROOT/lib/firewall.sh"
 
 usage() { cat <<'U'
 Usage: lab/apply.sh NAME [options]
   --dry-run        Check everything and show the plan. Changes nothing.
-  --recreate       Rebuild running seats whose settings changed (erases work on them)
+  --recreate       Rebuild running seats whose settings or image changed (erases work on them)
   --prune          Delete seats that are no longer in the lab (erases work on them)
   --no-wait        Do not wait for Windows to answer RDP
   --timeout SEC    How long to wait for RDP (default 600)
@@ -30,7 +34,7 @@ esac; done
 [ -n "$NAME" ] || { usage >&2; die "Which lab?"; }
 [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "--timeout must be a number of seconds."
 need_cmds python3 ip
-use_cluster
+use_cluster; nodeport_range
 lab_load "$NAME"; lab_validate; lab_lock
 M=$LAB_DIR/manifests
 
@@ -50,8 +54,7 @@ for s in "${seats[@]}"; do
 done
 
 # ---- Compare with what is running -----------------------------------------
-[ "$(kubectl -n kubevirt get kubevirt kubevirt -o json 2>/dev/null | jq -r '.status.phase // ""')" = Deployed ] \
-  || die "KubeVirt is not ready. Run install/04-install-kubevirt.sh"
+need_kubevirt "${EDEN_KUBEVIRT_WAIT:-0}"
 NS_NEW=0; ns_exists || NS_NEW=1
 declare -A hash=() strategy=() svc_mode=() svc_end=(); live=()
 if [ "$NS_NEW" = 0 ]; then
@@ -62,26 +65,31 @@ if [ "$NS_NEW" = 0 ]; then
   done <<<"$(kubectl -n "$NS" get vm -o json | jq -r '.items[]|select(.metadata.labels["eden/seat"])|[.metadata.name,(.metadata.annotations["eden/spec-hash"]//"none"),(.spec.runStrategy//""),(.metadata.deletionTimestamp//"")]|join("|")')"
   while read -r s m e; do if [ -n "$s" ]; then svc_mode[$s]=$m; svc_end[$s]=$e; fi; done <<<"$(live_endpoints)"
 fi
-create=() changed=() same=() stopped=() extra=() services=()
+older=''; if [ "$NS_NEW" = 0 ]; then older=" $(old_seats "$NS" | awk '{print $2}' | tr '\n' ' ')"; fi
+create=() changed=() outdated=() same=() stopped=() extra=() services=()
 for s in "${seats[@]}"; do
   if [ -z "${hash[$s]:-}" ]; then create+=("$s")
   elif [ "${hash[$s]}" != "$(sed -n 's/^    eden\/spec-hash: "\(.*\)"$/\1/p' "$M/$s-vm.yaml")" ]; then changed+=("$s")
   elif [ "${strategy[$s]}" = Halted ]; then stopped+=("$s")
+  elif [[ "$older" == *" $s "* ]]; then outdated+=("$s")
   else same+=("$s"); fi
   if [ "${svc_mode[$s]:-}" != "$ACCESS" ] || [ "${svc_end[$s]:-}" != "${endpoint[$s]}" ]; then services+=("$s"); fi
 done
 for s in "${live[@]}" "${!svc_mode[@]}"; do
   if [ -z "${endpoint[$s]:-}" ] && [[ " ${extra[*]} " != *" $s "* ]]; then extra+=("$s"); fi
 done
-rebuild=(); if [ "$RECREATE" = 1 ]; then rebuild=("${changed[@]}"); fi
+rebuild=(); if [ "$RECREATE" = 1 ]; then rebuild=("${changed[@]}" "${outdated[@]}"); fi
 
 step "Plan for lab '$LAB_NAME' (namespace $NS)"
 line() { local what=$1; shift; [ $# -eq 0 ] || echo "    $what ($#): $*"; }
 line "Create" "${create[@]}"
 line "Already running, left alone" "${same[@]}"
 line "Stopped by someone, left alone" "${stopped[@]}"
-if [ "$RECREATE" = 1 ]; then line "REBUILD, erasing work" "${changed[@]}"
-else line "Settings changed, NOT applied (use --recreate)" "${changed[@]}"; fi
+if [ "$RECREATE" = 1 ]; then line "REBUILD, erasing work" "${rebuild[@]}"
+else
+  line "Settings changed, NOT applied (use --recreate)" "${changed[@]}"
+  line "Running an older copy of the image, left alone (use --recreate)" "${outdated[@]}"
+fi
 if [ "$PRUNE" = 1 ]; then line "DELETE, erasing work" "${extra[@]}"
 else line "No longer in the lab, NOT deleted (use --prune)" "${extra[@]}"; fi
 line "New or changed address" "${services[@]}"
@@ -117,6 +125,17 @@ if [ ${#services[@]} -gt 0 ]; then
   ok "Addresses are free"
 fi
 todo=("${create[@]}" "${rebuild[@]}")
+if [ ${#todo[@]} -gt 0 ]; then
+  notes=$(kubectl get nodes -o json | jq -r --arg k "$IMAGE_NOTE" '.items[].metadata.annotations[$k] // empty')
+  if [ -n "$notes" ] && ! grep -qF "$IMAGE=" <<<"$notes"; then
+    warn "$IMAGE is not on any server yet, so the first seats wait for a large download. Better first: install/image.sh --use $(image_tag "$IMAGE")"
+  fi
+fi
+# Seats answer from this server even when its firewall keeps everyone else out
+fw=$(active_firewall)
+if [ -n "$fw" ] && [ "$(id -u)" -eq 0 ] && [ -n "$(fw_commands "$(cluster_node_ips)" "$(cluster_pod_cidrs)" "$(cluster_service_cidrs)")" ]; then
+  warn "The firewall ($fw) on this server blocks seats or parts of the cluster. Open it with: network/open-firewall.sh"
+elif [ -n "$fw" ] && [ "$(id -u)" -ne 0 ]; then info "A firewall is on. If students cannot connect: sudo network/open-firewall.sh --check"; fi
 validate() { # namespace must exist for a server-side check
   local f args=()
   for s in "${todo[@]}"; do args+=(-f "$M/$s-vm.yaml"); done

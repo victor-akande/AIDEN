@@ -26,7 +26,7 @@ A lab is a small settings file. You create it, apply it, and delete it after cla
 | **Operating system** | openEuler 24.03 or Ubuntu 24.04. RHEL, Rocky, Alma 9 and Debian 12 or newer should work but are untested. |
 | **cgroup v2** | Required. Kubernetes 1.35 and newer will not start on cgroup v1. Some openEuler releases still start on v1; setup can switch it. |
 | **Memory** | About 8.5 GiB per seat at the default size, plus 4 GiB or more for the server |
-| **Disk** | 80 GiB free or more where `/var/lib/containerd` lives |
+| **Disk** | 80 GiB free or more on a local disk. Setup asks which one if there are several. |
 | **Internet** | For setup only. Classes run without it. |
 | **Access** | Root on the server |
 
@@ -51,7 +51,11 @@ lab/create.sh          # describe a lab
 lab/apply.sh ensp-lab  # start it
 ```
 
-`setup.sh` turns off swap and the firewall (firewalld or ufw), sets SELinux to permissive where it is used, and records the original settings so `teardown.sh` can put them back. It is safe to run again: finished steps are skipped.
+`setup.sh` turns off swap, sets SELinux to permissive where it is used, and records the original settings so `teardown.sh` can put them back. It is safe to run again: finished steps are skipped.
+
+**The firewall stays on.** If firewalld or ufw is running, setup opens it for the cluster's own servers, the pod network and the service network, and lets the LAN reach seats on the Remote Desktop port only. To turn it off instead, use `--firewall-off`.
+
+**Images and seats can live on another disk.** With several disks, setup lists them with their free space and recommends the one with the most. To answer in advance, use `--storage /data`.
 
 ### Complete examples
 
@@ -76,6 +80,35 @@ Copy the file over, then run setup with it:
 ```bash
 ./setup.sh --image-file /path/to/aiden-image.tar
 ```
+
+**Versions.** To see which versions exist, whether yours is current, and to choose another:
+
+```bash
+install/image.sh --check    # is this server's copy the newest, and do all seats use it?
+install/image.sh            # list the versions and choose. The newest is recommended.
+```
+
+Labs you make afterwards use the version you chose. Seats that are already running keep their old copy until you rebuild them with `lab/apply.sh NAME --recreate`, which erases the work on them.
+
+## Using a cluster you already have
+
+`check-cluster.sh` looks at an existing cluster and changes nothing. It lists what has to be fixed before seats can run, what is worth doing, and the exact commands for both:
+
+```bash
+./check-cluster.sh
+```
+
+When it says the cluster is ready, continue with `lab/create.sh`. You can also run `./setup.sh`: it does the same check first, keeps your cluster as it is, and adds only what is missing.
+
+| Your cluster has | What happens |
+|---|---|
+| Another network plugin, such as Calico or Flannel | It stays. Seats use `nodeport`. `l2` is not available, because only Cilium offers it. |
+| A firewall | `network/open-firewall.sh` shows the rules it needs, asks, then adds them |
+| Too little room in `/var/lib/containerd` | The check prints the commands to move it to a bigger disk. No script does this for you, because the cluster has to stop. |
+| An older copy of the Windows image | `install/image.sh` updates it |
+| K3s, RKE2 or CRI-O | Not supported yet. The check says so. |
+
+`teardown.sh` refuses to remove a cluster that `setup.sh` did not make, unless you add `--force`.
 
 ## Adding more servers
 
@@ -135,7 +168,7 @@ Some seats on the other servers can also stop answering for up to a minute, unti
 
 **The main server.** Seats on workers keep running, but you cannot start or change labs until it is back. With `nodeport`, students can connect to a worker's address instead, using the same port. With `l2`, many or all seats cannot be reached until then. Seats that ran on the main server start again, fresh.
 
-**All servers,** as in a power cut. Everything comes back by itself, with fresh seats.
+**All servers,** as in a power cut. Everything comes back by itself, with fresh seats, so any work on them is gone. Put the servers on a UPS if that matters.
 
 ## Running a class
 
@@ -265,17 +298,20 @@ Every script has `--help`. Run them as root on the main server.
 
 | Script | What it does |
 |---|---|
+| `check-cluster.sh` | Checks an existing cluster and prints the commands it needs. Changes nothing. |
 | `setup.sh` | Runs the four install steps, then offers to set up `l2` |
 | `install/01-prepare-host.sh` | Checks and prepares the server, installs containerd |
 | `install/02-install-kubernetes.sh` | Creates the cluster, without kube-proxy |
 | `install/03-install-cilium.sh` | Installs Cilium, Hubble (CLI and UI) and L2 announcements. On an existing Cilium, turns on only what is missing. |
 | `install/04-install-kubevirt.sh` | Installs KubeVirt and virtctl, downloads the Windows image |
-| `cluster/add-worker.sh` | Adds a server for more seats |
+| `install/image.sh` | Lists the versions of the Windows image, and changes the one new labs use |
+| `cluster/add-worker.sh` | Adds a server for more seats. It opens the firewall on every server for the new one, and puts the image on the new server's biggest disk (`--storage` to choose). |
 | `cluster/prepare-workers.sh` | Prepares new workers all at once. `setup.sh` runs it for you |
 | `cluster/remove-worker.sh` | Takes a worker out and restores its settings |
 | `cluster/sync-image.sh` | Sends the main server's Windows image to every worker |
+| `network/open-firewall.sh` | Opens this server's firewall for the cluster and Remote Desktop. `--check` only shows what is missing, `--remove` undoes it. |
 | `network/configure-l2.sh` | Sets the LAN addresses seats may use. `--show` lists them. |
-| `lab/create.sh` | Writes a lab's settings and manifests |
+| `lab/create.sh` | Writes a lab's settings and manifests. `--dry-run` shows them without writing. |
 | `lab/apply.sh` | Starts or updates a lab |
 | `lab/status.sh` | Shows seats, addresses, RDP state and which server each seat is on |
 | `lab/delete.sh` | Deletes a lab. `--purge` also deletes its settings. |
@@ -294,7 +330,7 @@ To run without questions, for example from automation, pass the options and `--y
 |---|---|
 | `SEATS`, `MEMORY`, `CORES` | Number of VMs, and the size of each |
 | `ACCESS` | `nodeport` or `l2` |
-| `NODEPORT_START` | First port to try, from 30000 to 32767 |
+| `NODEPORT_START` | First port to try, from 30000 to 32767 unless your cluster uses another range |
 | `IP_START` | First address to try in the pool. Empty means the first free one. |
 | `CPU_MODEL` | Keep `host-passthrough`: eNSP needs nested virtualization |
 | `IMAGE`, `IMAGE_PATH` | The Windows image, and the disk's path inside it |
@@ -314,7 +350,9 @@ A routine system update will not change Kubernetes or containerd. The install sc
 
 Before changing versions, check that Kubernetes, Cilium and KubeVirt support each other, and try it on a spare machine.
 
-The Windows image is set to `:latest`, so a new download can bring a different image. Use a fixed tag in `LAB_IMAGE` if you need every class to be identical.
+The Windows image is set to `:latest`, so a new download can bring a different image. If you need every class to be identical, choose a fixed version with `install/image.sh --use v2`. The choice is kept in `settings.env`, which Git ignores.
+
+**Certificates.** Kubernetes' own certificates last one year. Upgrading Kubernetes renews them, and so does `kubeadm certs renew all` followed by a reboot. `check-cluster.sh` shows how many days are left.
 
 ## Troubleshooting
 
@@ -328,6 +366,10 @@ The Windows image is set to `:latest`, so a new download can bring a different i
 | "clashes with containerd.io" | Remove the distribution's own `containerd` or `docker.io` package first |
 | `kubeadm init` failed part-way | Run `kubeadm reset -f`, then `./setup.sh` again |
 | "No server has the seat image ready" | Run `install/04-install-kubevirt.sh` again. It is needed once after updating these scripts from an older version. |
+| Students cannot connect, but the server itself can | A firewall is in the way. Run `network/open-firewall.sh --check`. |
+| Pods crash with "no route to host" | The firewall blocks the pod network. Run `network/open-firewall.sh`. |
+| `kubectl` or `lab/` scripts say your user has no access | Run them with `sudo`, or use the two commands shown in the message |
+| "Running an older copy of the image" | `lab/apply.sh NAME --recreate` updates those seats and erases the work on them |
 | "Only N fit" | Use fewer seats or less memory, or delete another lab. VMs outside Kubernetes also use memory. |
 | A seat is not answering | Windows may still be starting. Run `lab/status.sh NAME`, then `kubectl -n eden-NAME describe vmi seat-01` |
 | A seat never starts | `kubectl -n eden-NAME get events --sort-by=.lastTimestamp` |
@@ -347,17 +389,17 @@ This deletes the cluster and **every lab**, and cleans the workers too. It asks 
 ## Security
 
 - **Every seat has the same Windows login**, built into the image. Anyone who can reach a seat can sign in to it, including other students. Use EDEN in a supervised class on a trusted network.
-- Setup turns the firewall off and SELinux to permissive.
+- Setup keeps the firewall on and opens only what the cluster and Remote Desktop need. It sets SELinux to permissive.
 - `--admin-user` gives that person full control of the cluster.
 - `labs/` is ignored by Git because it holds internal addresses.
 
 ## Folders
 
 ```
-setup.sh  teardown.sh  versions.env
-install/   the four setup steps
+setup.sh  check-cluster.sh  teardown.sh  versions.env
+install/   the four setup steps, and the image version
 cluster/   add and remove workers
-network/   LAN addresses for seats
+network/   firewall, and LAN addresses for seats
 lab/       create, apply, status, delete
 labs/      your labs (created by lab/create.sh)
 lib/       shared code

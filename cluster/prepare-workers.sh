@@ -40,8 +40,8 @@ restart_worker() { # TARGET
   done
   die "It did not come back after the restart."
 }
-prepare() { # TARGET INTERFACE
-  local rc=0 run=(bash "$WORKER_DIR/install/01-prepare-host.sh" --worker --interface "$2" --pod-cidr "$POD_CIDR" --yes)
+prepare() { # TARGET INTERFACE MAIN_ADDRESS
+  local rc=0 run=(bash "$WORKER_DIR/install/01-prepare-host.sh" --worker --interface "$2" --pod-cidr "$POD_CIDR" --nodes "$3" --yes)
   send_scripts "$1" "$K8S_VERSION" || die "Could not copy the scripts."
   if [ "$CGROUP_ONLY" = 1 ] && [ "$(on_worker "$1" stat -fc %T /sys/fs/cgroup </dev/null)" = cgroup2fs ]; then return 0; fi
   on_worker "$1" "${run[@]}" </dev/null || rc=$?
@@ -55,7 +55,7 @@ prepare() { # TARGET INTERFACE
 }
 
 # Clones and wrong servers must be found before anything changes
-names=" $(hostname | tr '[:upper:]' '[:lower:]') " ids=" $(cat /etc/machine-id) "
+names=" $(uname -n | tr '[:upper:]' '[:lower:]') " ids=" $(cat /etc/machine-id) "
 pids=() who=() failed=0
 for a in "${LIST[@]}"; do
   t=$(worker_target "$a"); ip=$(getent ahostsv4 "${t#*@}" | awk '{print $1; exit}') || ip=''
@@ -78,7 +78,7 @@ for a in "${LIST[@]}"; do
   names+="$name "; ids+="$mid "
   if [ "$prepared" = "$K8S_VERSION,$POD_CIDR,$dev" ]; then ok "$name is already prepared"; continue; fi
   info "Preparing $name ($wip)"
-  prepare "$t" "$dev" > "$LOGS/$name.log" 2>&1 & pids+=($!); who+=("$name")
+  prepare "$t" "$dev" "$me" > "$LOGS/$name.log" 2>&1 & pids+=($!); who+=("$name")
 done
 for i in "${!pids[@]}"; do
   if wait "${pids[$i]}"; then ok "${who[$i]} $([ "$CGROUP_ONLY" = 1 ] && echo "uses cgroup v2" || echo "is prepared")"

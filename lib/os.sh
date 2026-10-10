@@ -148,9 +148,21 @@ R
       _apt_repo kubernetes "$url/deb/Release.key" "$url/deb/ /"
       _apt_install_pinned "$1" kubelet kubeadm kubectl;;
   esac
+  copy_cni_plugins
+}
+# openEuler and RHEL can install the standard network plugins from their own package, in a folder containerd
+# does not look in. Cilium brings its own, but Flannel, Calico and others need them.
+copy_cni_plugins() {
+  local f
+  mkdir -p /opt/cni/bin
+  for f in /usr/libexec/cni/*; do
+    if [ -f "$f" ] && [ -x "$f" ] && [ ! -e "/opt/cni/bin/${f##*/}" ]; then cp "$f" /opt/cni/bin/; fi
+  done
 }
 
 remove_kubernetes_packages() {
+  local f
+  for f in /usr/libexec/cni/*; do if cmp -s "$f" "/opt/cni/bin/${f##*/}"; then rm -f "/opt/cni/bin/${f##*/}"; fi; done
   case $OS_FAMILY in
     rhel) free_dnf; dnf remove -y --disableexcludes=all kubelet kubeadm kubectl || true; rm -f /etc/yum.repos.d/kubernetes.repo;;
     debian)
@@ -171,7 +183,14 @@ remove_containerd_package() { # present|absent: was the Docker repository here f
 # Add the kernel option for cgroup v2. Takes effect after a reboot.
 enable_cgroup_v2() {
   local opt=systemd.unified_cgroup_hierarchy=1
-  if command -v grubby >/dev/null; then grubby --update-kernel=ALL --args="$opt"
+  if command -v grubby >/dev/null; then
+    grubby --update-kernel=ALL --args="$opt"
+    # On servers that start without UEFI, grubby can change the UEFI menu instead of the one in use
+    if [ ! -d /sys/firmware/efi ] && [ -f /boot/grub2/grub.cfg ]; then
+      sed -i -E "/^[[:space:]]*linux(16)?[[:space:]]/{/$opt/! s/[[:space:]]*\$/ $opt/}" /boot/grub2/grub.cfg
+    fi
+    # For kernels installed later
+    if [ -f /etc/default/grub ] && ! grep -q "$opt" /etc/default/grub; then sed -i -E "s/^(GRUB_CMDLINE_LINUX=\"[^\"]*)\"/\1 $opt\"/" /etc/default/grub; fi
   elif command -v update-grub >/dev/null; then
     mkdir -p /etc/default/grub.d
     echo "GRUB_CMDLINE_LINUX=\"\$GRUB_CMDLINE_LINUX $opt\"" > /etc/default/grub.d/99-eden-cgroup.cfg

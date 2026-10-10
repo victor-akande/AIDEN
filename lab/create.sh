@@ -5,6 +5,8 @@ set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 source "$EDEN_ROOT/lib/l2.sh"
 source "$EDEN_ROOT/lib/lab.sh"
+source "$EDEN_ROOT/lib/cluster.sh"
+source "$EDEN_ROOT/lib/image.sh"
 
 usage() { cat <<'U'
 Usage: lab/create.sh [NAME] [options]
@@ -15,12 +17,14 @@ Usage: lab/create.sh [NAME] [options]
                          l2       (one LAN address per seat, port 3389)
   --nodeport-start PORT  First port to try (default 30001)
   --ip-start IP          First address to try (default: first free in the pool)
+  --image TAG            Version of the Windows image, such as v2 (see install/image.sh)
+  --dry-run              Check the settings and show the result. Writes nothing.
   --regenerate           Rebuild the manifests from an edited lab.env, ask nothing
   --yes                  Accept defaults, ask nothing
 Run it again on an existing lab to change it. Seats keep their addresses.
 U
 }
-NAME='' REGEN=0
+NAME='' REGEN=0 DRY=0
 declare -A opt=()
 while [ $# -gt 0 ]; do case $1 in
   --seats) need_value "$@"; opt[SEATS]=$2; shift 2;;
@@ -29,13 +33,15 @@ while [ $# -gt 0 ]; do case $1 in
   --access) need_value "$@"; opt[ACCESS]=$2; shift 2;;
   --nodeport-start) need_value "$@"; opt[NODEPORT_START]=$2; shift 2;;
   --ip-start) need_value "$@"; opt[IP_START]=$2; shift 2;;
+  --image) need_value "$@"; opt[IMAGE]=$(image_ref "$2"); shift 2;;
+  --dry-run) DRY=1; shift;;
   --regenerate) REGEN=1; shift;;
   --yes) EDEN_YES=1; shift;;
   -h|--help) usage; exit 0;;
   -*) usage >&2; die "Unknown option: $1";;
   *) [ -z "$NAME" ] || die "Give one lab name."; NAME=$1; shift;;
 esac; done
-use_cluster
+use_cluster; nodeport_range
 
 if [ -z "$NAME" ]; then
   [ "$REGEN" = 0 ] || die "--regenerate needs a lab name."
@@ -49,7 +55,7 @@ if [ -f "$LABS_DIR/$NAME/lab.env" ]; then
   [ "$REGEN" = 1 ] || echo "Lab '$NAME' exists. Its current settings are the defaults below."
 else
   [ "$REGEN" = 0 ] || die "No lab called '$NAME' to regenerate."
-  LAB_DIR=$LABS_DIR/$NAME LAB_NAME=$NAME SEATS=1 MEMORY=8Gi CORES=2 NODEPORT_START=30001 IP_START=''
+  LAB_DIR=$LABS_DIR/$NAME LAB_NAME=$NAME SEATS=1 MEMORY=8Gi CORES=2 NODEPORT_START=$((NODEPORT_MIN + 1)) IP_START=''
   CPU_MODEL=host-passthrough IMAGE=$LAB_IMAGE IMAGE_PATH=$LAB_IMAGE_PATH
   ACCESS=nodeport; if l2_pools | grep ' ours$' >/dev/null; then ACCESS=l2; fi
 fi
@@ -67,6 +73,12 @@ if [ -z "${opt[ACCESS]:-}" ] && [ "$REGEN" = 0 ] && [ "$EDEN_YES" = 0 ]; then
   echo "         l2       = every seat gets its own LAN address"
 fi
 q ACCESS "Access" valid_access
+if [ "$ACCESS" = l2 ] && ! l2_enabled; then
+  cni=$(cluster_cni)
+  if [ "$cni" != cilium ]; then die "This cluster uses ${cni:-no known network plugin}, and only Cilium can give seats their own LAN address. Use --access nodeport."; fi
+  die "L2 announcements are off in Cilium. Run install/03-install-cilium.sh first, or use --access nodeport."
+fi
+if [ -n "${opt[IMAGE]:-}" ]; then IMAGE=${opt[IMAGE]}; fi
 if [ "$ACCESS" = nodeport ]; then q NODEPORT_START "First port" valid_nodeport
 elif [ -n "${opt[IP_START]:-}" ]; then q IP_START "" valid_ip_or_empty; fi
 lab_validate
@@ -117,7 +129,7 @@ if [ "$missing" -gt 0 ]; then
     done <<<"$pools"
     what="free addresses in the pool"
   else
-    for ((e=NODEPORT_START; e<=32767 && ${#free[@]}<missing; e++)); do if [ -z "${taken[$e]:-}" ]; then free+=("$e"); fi; done
+    for ((e=NODEPORT_START; e<=NODEPORT_MAX && ${#free[@]}<missing; e++)); do if [ -z "${taken[$e]:-}" ]; then free+=("$e"); fi; done
     what="free ports from $NODEPORT_START up"
   fi
   [ ${#free[@]} -ge "$missing" ] || die "This lab needs $missing more, but there are only ${#free[@]} $what. Nothing was written."
@@ -153,6 +165,13 @@ for ((n=1; n<=SEATS; n++)); do
   render_vm "$s" > "$new/manifests/$s-vm.yaml"
   render_service "$s" "$e" > "$new/manifests/$s-service.yaml"
 done
+if [ "$DRY" = 1 ]; then
+  echo; echo "labs/$LAB_NAME would have $SEATS seats, $CORES cores and $MEMORY each, $ACCESS access, image $IMAGE:"
+  awk '{print "    " $1 "  " $3}' "$new/endpoints"
+  { read -r fits; read -r why; } <<<"$(seat_capacity $(( $(mem_mib "$MEMORY") + SEAT_OVERHEAD_MIB )))"
+  echo "Seats of this size that fit right now: $fits ($why)."
+  echo; echo "Dry run. Nothing was written."; exit 0
+fi
 rm -rf "$LAB_DIR/manifests"
 mv "$new/manifests" "$LAB_DIR/manifests"; mv "$new/endpoints" "$LAB_DIR/endpoints"; mv "$new/lab.env" "$LAB_DIR/lab.env"
 

@@ -122,7 +122,7 @@ One command installs all four servers and sets the seat addresses:
   --workers 192.168.10.11,192.168.10.12,eden@192.168.10.13
 ```
 
-`--yes` accepts the defaults, so setup does not stop to ask questions. `--reboot-workers` lets setup restart a worker that has to switch to cgroup v2. Setup turns off swap and the firewall on every server, and sets SELinux to permissive on openEuler. It remembers the old settings, so they can be put back later.
+`--yes` accepts the defaults, so setup does not stop to ask questions. `--reboot-workers` lets setup restart a worker that has to switch to cgroup v2. On every server, setup turns off swap, opens the firewall for the cluster and Remote Desktop, and sets SELinux to permissive on openEuler. It remembers the old settings, so they can be put back later.
 
 **If the main server uses cgroup v1,** setup switches it to v2 and stops. Restart the server with `reboot`, sign in again, and run the same command once more from the `AIDEN` folder.
 

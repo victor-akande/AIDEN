@@ -5,6 +5,7 @@ EDEN_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=../versions.env
 source "$EDEN_ROOT/versions.env"
 
+EDEN_SETTINGS=${EDEN_SETTINGS:-$EDEN_ROOT/settings.env}   # this server's own choices, not in Git
 EDEN_STATE_DIR=${EDEN_STATE_DIR:-/var/lib/eden}
 EDEN_YES=${EDEN_YES:-0}
 
@@ -37,6 +38,16 @@ need_value() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value."; }
 use_cluster() {
   if [ -z "${KUBECONFIG:-}" ] && [ -r /etc/kubernetes/admin.conf ]; then
     export KUBECONFIG=/etc/kubernetes/admin.conf
+  fi
+  if [ -z "${KUBECONFIG:-}" ] && [ ! -r "${HOME:-/root}/.kube/config" ]; then
+    # K3s and RKE2 keep it elsewhere
+    local f
+    for f in /etc/rancher/k3s/k3s.yaml /etc/rancher/rke2/rke2.yaml; do if [ -r "$f" ]; then export KUBECONFIG=$f; fi; done
+    if [ -z "${KUBECONFIG:-}" ] && [ -e /etc/kubernetes/admin.conf ]; then
+      die "Your user ($(id -un)) has no access to the cluster yet. Run this with sudo, or give yourself access once:
+         mkdir -p ~/.kube
+         sudo install -m 600 -o $(id -un) /etc/kubernetes/admin.conf ~/.kube/config"
+    fi
   fi
   need_cmds kubectl jq
   # Kubernetes can pause for some seconds while many seats start, so do not give up at once
@@ -201,3 +212,6 @@ install_release_bin() {
   rm -rf "$tmp"
   [ "$existed" = 1 ] || record_state installed-bins "/usr/local/bin/$name"
 }
+
+# The image chosen with install/image.sh, if any
+if [ -f "$EDEN_SETTINGS" ]; then load_env "$EDEN_SETTINGS" LAB_IMAGE; fi

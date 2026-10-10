@@ -4,6 +4,9 @@ connection costs one piece and not the whole image. Run it again to continue.
 
 Usage: fetch_layers.py IMAGE FOLDER [DIGEST_TO_SKIP...]
 Prints "DIGEST SIZE FILE" for each layer. containerd checks the digest later.
+       fetch_layers.py --info IMAGE         prints "ID SIZE LAYER,LAYER"
+       fetch_layers.py --tags REPOSITORY    prints "TAG ID SIZE" for each version
+ID is the digest of the image's configuration.
 Exits 2 if this registry cannot be used this way, 1 if the network failed.
 """
 import json
@@ -114,6 +117,35 @@ def manifest(reg, ref):
     return m
 
 
+def describe(m):
+    return m["config"]["digest"], sum(x["size"] for x in m["layers"]), ",".join(x["digest"] for x in m["layers"])
+
+
+def info(image):
+    host, repo, ref = split(image)
+    print(*describe(manifest(Registry(host, repo), ref)))
+
+
+def tags(image):
+    host, repo, _ = split(image)
+    reg = Registry(host, repo)
+
+    def get():
+        with reg.open("/tags/list", {}) as r:
+            return json.load(r)["tags"]
+    names = retry(get)
+
+    def one(tag):
+        try:
+            return describe(manifest(reg, tag))
+        except Unsupported:  # not an Intel/AMD image
+            return None
+    with ThreadPoolExecutor(WORKERS) as pool:
+        for tag, d in zip(names, pool.map(one, names)):
+            if d:
+                print(tag, d[0], d[1])
+
+
 def download(reg, digest, size, path):
     record = path + ".pieces"
     have = set()
@@ -182,7 +214,12 @@ def main():
 
 
 try:
-    main()
+    if sys.argv[1] == "--info":
+        info(sys.argv[2])
+    elif sys.argv[1] == "--tags":
+        tags(sys.argv[2])
+    else:
+        main()
 except Unsupported as e:
     print(f"    Not downloading in pieces: {e}", file=sys.stderr)
     code = 2

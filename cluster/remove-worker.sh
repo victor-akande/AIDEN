@@ -40,9 +40,18 @@ if [ "$GONE" = 0 ]; then
   kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data --force --timeout=5m \
     || die "Some work is still on $NODE. Run this again, or put it back in use with: kubectl uncordon $NODE"
 fi
+old_ip=$(kubectl get node "$NODE" -o json | jq -r '[.status.addresses[]|select(.type=="InternalIP" and (.address|contains(":")|not)).address][0] // empty') || old_ip=''
 kubectl delete node "$NODE"
 if [ "$GONE" = 0 ]; then
   step "Cleaning $NODE"
   reset_worker "$T" || die "$NODE left the cluster but was not cleaned. On that server run: bash $WORKER_DIR/teardown.sh"
+fi
+if [ -n "$old_ip" ]; then
+  step "Closing the other servers' firewalls to $old_ip"
+  bash "$EDEN_ROOT/network/open-firewall.sh" --forget "$old_ip" || warn "Could not change the firewall here."
+  while read -r w t <&4; do
+    [ -n "$t" ] || continue
+    on_worker "$t" bash "$WORKER_DIR/network/open-firewall.sh" --forget "$old_ip" </dev/null || warn "Could not change the firewall on $w."
+  done 4<<<"$(workers)"
 fi
 echo; echo "$NODE is out of the cluster."

@@ -97,7 +97,7 @@ One command installs it all and sets the seat addresses:
 ./setup.sh --interface eno1 --l2 192.168.10.101-192.168.10.130 --yes
 ```
 
-`--yes` accepts the defaults, so setup does not stop to ask questions. Setup turns off swap and the firewall (ufw). It remembers the old settings, so they can be put back later.
+`--yes` accepts the defaults, so setup does not stop to ask questions. Setup turns off swap, and opens the firewall (ufw) for the cluster and Remote Desktop. It remembers the old settings, so they can be put back later.
 
 ```
 Step 1 of 4: prepare the host

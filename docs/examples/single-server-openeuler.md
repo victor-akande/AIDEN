@@ -86,7 +86,7 @@ One command installs it all and sets the seat addresses:
 ./setup.sh --interface eno1 --l2 192.168.10.101-192.168.10.130 --yes
 ```
 
-`--yes` accepts the defaults, so setup does not stop to ask questions. Setup turns off swap and the firewall (firewalld), sets SELinux to permissive. It remembers the old settings, so they can be put back later.
+`--yes` accepts the defaults, so setup does not stop to ask questions. Setup turns off swap, opens the firewall (firewalld) for the cluster and Remote Desktop, and sets SELinux to permissive. It remembers the old settings, so they can be put back later.
 
 **If the check found cgroup v1,** setup switches it to v2 and stops there:
 

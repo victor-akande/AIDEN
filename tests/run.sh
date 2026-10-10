@@ -4,7 +4,7 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-export LABS_DIR=$T/labs FAKE=$T/fake PATH=$T/bin:$PATH KUBECONFIG=/dev/null
+export EDEN_SETTINGS=$T/settings.env LABS_DIR=$T/labs FAKE=$T/fake PATH=$T/bin:$PATH KUBECONFIG=/dev/null
 mkdir -p "$LABS_DIR" "$FAKE" "$T/bin"
 pass=0 failed=0
 t()  { local n=$1; shift; if "$@" >"$T/out" 2>&1; then pass=$((pass+1)); else failed=$((failed+1)); echo "FAIL: $n"; sed 's/^/      /' "$T/out" | tail -8; fi; }
@@ -27,6 +27,27 @@ case "${args[0]} ${args[1]:-}" in
 esac
 if [ -f "$FAKE/$f" ]; then cat "$FAKE/$f"; else echo '{"items":[]}'; fi
 K
+# A firewall that is off unless a test turns it on, so the real one is never touched
+cat > "$T/bin/systemctl" <<'K'
+#!/bin/bash
+case "$*" in is-active*firewalld) [ -f "$FAKE/fw" ];; *) exit 1;; esac
+K
+cat > "$T/bin/firewall-cmd" <<'K'
+#!/bin/bash
+# Keeps zones and policies as files in $FAKE/fw.d
+echo "$*" >> "$FAKE/fwcalls"; d=$FAKE/fw.d; mkdir -p "$d"
+z=public p=''; for a in "$@"; do case $a in --zone=*) z=${a#*=};; --policy=*) p=${a#*=};; esac; done; f=$d/zone-$z; [ -z "$p" ] || f=$d/pol-$p
+for a in "$@"; do v=${a#*=}; case $a in
+  --get-zones) ls "$d" | sed -n 's/^zone-//p' | tr '\n' ' ';; --get-policies) ls "$d" | sed -n 's/^pol-//p' | tr '\n' ' ';;
+  --new-zone=*) touch "$d/zone-$v";; --new-policy=*) touch "$d/pol-$v";;
+  --set-target=*) echo "target $v" >> "$f";; --get-target) grep -q 'target ACCEPT' "$f" && echo ACCEPT || echo default;;
+  --add-source=*) grep -qxF "src $v" "$d"/zone-* 2>/dev/null && exit 26; echo "src $v" >> "$f";; --remove-source=*) sed -i "\#^src $v\$#d" "$f";;
+  --get-zone-of-source=*) grep -lxF "src $v" "$d"/zone-* | sed 's/.*zone-//';;
+  --add-*) echo "${a#--add-}" >> "$f";; --query-*) grep -qxF -- "${a#--query-}" "$f"; exit;;
+  --list-all-zones) for x in "$d"/zone-*; do echo "${x##*zone-}"; echo "  sources: $(sed -n 's/^src //p' "$x" | tr '\n' ' ')"; done;;
+esac; done; exit 0
+K
+printf '#!/bin/bash\nexit 1\n' > "$T/bin/ufw"
 printf '#!/bin/bash\nexit 0\n' > "$T/bin/arping"; chmod +x "$T/bin/"*
 echo '{"status":{"phase":"Deployed"}}' > "$FAKE/kubevirt.json"
 echo '{"data":{"enable-l2-announcements":"true"}}' > "$FAKE/cm.json"
@@ -209,7 +230,7 @@ case $c in
   *"images import"*) cat >/dev/null; cat "$FAKE/lands-as" > "$FAKE/worker-image";;
   *--join*) cat > "$FAKE/joined";;
   *ca.crt*) cat "$FAKE/worker-ca" 2>/dev/null;;
-  *hostname*) echo w1;;
+  *"uname -n"*) echo w1;;
   *tar*|*teardown*) cat > "$FAKE/last-input";;
 esac
 K
@@ -398,6 +419,79 @@ t "download: continued, not started again" test "$(sort -u "$FAKE/asked" | wc -l
 REF=:nope; get >/dev/null 2>&1; t "download: unknown image is left to containerd" eq $? 2; REF=''
 kill $reg
 
+# ---- Existing clusters: networks, plugins, firewall, image versions
+source "$ROOT/lib/cluster.sh"; source "$ROOT/lib/firewall.sh"; source "$ROOT/lib/image.sh"; source "$ROOT/lib/storage.sh"
+C2=$T/c2; mkdir -p "$C2"
+cat > "$C2/kubectl" <<'K'
+#!/bin/bash
+case "$*" in
+  *"get ds"*) f=ds;; *"cm kubeadm-config"*) f=kubeadm;; *"cm cilium-config"*) f=cilium;; *"get cm -A"*) f=cms;; *ippools*) f=ippools;; *servicecidrs*) f=svccidr;;
+  *"-n kube-system get pods"*) f=syspods;; *"-n kubevirt get pods"*) f=kvpods;; *"get kubevirt "*) f=kv;; *"get pods"*) f=pods;; *"get nodes"*) f=nodes;; *) exit 0;;
+esac
+cat "$FAKE/c2/$f" 2>/dev/null || { [[ "$*" == *ippools* || "$*" == *servicecidrs* ]] && exit 1; echo '{"items":[]}'; }
+K
+chmod +x "$C2/kubectl"; OLDPATH=$PATH; PATH=$C2:$PATH; c2() { rm -rf "$FAKE/c2"; mkdir -p "$FAKE/c2"; }; put() { cat > "$FAKE/c2/$1"; }
+ds() { echo '{"items":[{"metadata":{"name":"'"$1"'"}}]}' | put ds; }
+ka() { jq -n --arg p "$1" --arg s "$2" '{data:{ClusterConfiguration:("networking:\n  podSubnet: "+$p+"\n  serviceSubnet: "+$s+"\n")}}' | put kubeadm; }
+list() { "$@" | tr '\n' ' '; }
+c2; ds cilium; ka 192.168.0.0/16 10.96.0.0/12; echo '{"data":{"ipam":"cluster-pool","cluster-pool-ipv4-cidr":"172.16.0.0/16"}}' | put cilium
+t "plugin: Cilium" eq "$(cluster_cni)" cilium
+t "pods: Cilium's own pool counts, not kubeadm's" eq "$(list cluster_pod_cidrs)" "172.16.0.0/16 "
+t "services: from kubeadm" eq "$(list cluster_service_cidrs)" "10.96.0.0/12 "
+c2; ds calico-node; ka 10.0.0.0/16 10.96.0.0/12; echo '{"items":[{"spec":{"cidr":"10.200.0.0/16"}},{"spec":{"cidr":"fd00::/48"}},{"spec":{"cidr":"10.9.0.0/16","disabled":true}}]}' | put ippools
+t "pods: Calico's active IPv4 pools" eq "$(cluster_cni) $(list cluster_pod_cidrs)" "calico 10.200.0.0/16 "
+c2; ds kube-flannel-ds; echo '{"items":[{"metadata":{"name":"kube-flannel-cfg"},"data":{"net-conf.json":"{\"Network\":\"10.244.0.0/16\"}"}}]}' | put cms
+echo '{"items":[{"spec":{},"status":{"podIP":"10.99.3.7"}},{"spec":{"hostNetwork":true},"status":{"podIP":"192.0.2.1"}},{"spec":{},"status":{"podIP":"10.244.1.2"}}]}' | put pods
+t "pods: a pod outside the setting is noticed" eq "$(cluster_cni) $(list cluster_pod_cidrs)" "flannel 10.244.0.0/16 10.99.3.0/24 "
+c2; echo '{"items":[{"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' | put nodes; ds something
+t "plugin: unknown but working" eq "$(cluster_cni)" unknown
+own=$T/own; mkdir -p "$own"; touch "$own/original.env"
+t "plugin: a file left from an earlier cluster does not count" eq "$(EDEN_STATE_DIR=$own; cluster_cni)" ""
+echo '{"items":[{"spec":{},"status":{"podIP":"10.1.0.2"}}]}' | put pods
+t "plugin: on our own cluster, a pod with an address counts" eq "$(EDEN_STATE_DIR=$own; cluster_cni)" unknown
+echo '{"items":[{"status":{"conditions":[{"type":"Ready","status":"False"}]}}]}' | put nodes
+t "plugin: none yet" eq "$(cluster_cni)" ""
+t "ports: the usual range" eq "$(cluster_nodeports)" "30000 32767"
+echo '{"items":[{"metadata":{"name":"kube-apiserver-m1"},"spec":{"containers":[{"command":["kube-apiserver","--service-node-port-range=20000-22000","--service-cluster-ip-range=10.7.0.0/16"]}]}}]}' | put syspods
+t "ports: another range" eq "$(cluster_nodeports)" "20000 22000"
+t "services: from the API server" eq "$(list cluster_service_cidrs)" "10.7.0.0/16 "
+echo '{"status":{"phase":"Deployed","conditions":[{"type":"Available","status":"False"}]}}' | put kv
+echo '{"items":[{"metadata":{"name":"virt-api-1"},"status":{"phase":"Running","containerStatuses":[{"ready":false}]}}]}' | put kvpods
+t "KubeVirt installed but crashing is not ready" refuses "virt-api-1" kubevirt_problem
+echo '{"status":{"phase":"Deployed","conditions":[{"type":"Available","status":"True"}]}}' | put kv
+t "KubeVirt ready" kubevirt_problem
+c2; echo '{"items":[{"metadata":{"name":"m1","annotations":{"eden/images":"r/a:v1=sha256:one r/a:latest=sha256:new"}}}]}' | put nodes
+seat() { echo '{"metadata":{"namespace":"eden-x","labels":{"eden/seat":"'"$1"'"}},"spec":{"nodeName":"m1","containers":[{"name":"volumebootdisk","image":"'"$2"'"}]},"status":{"phase":"Running","containerStatuses":[{"name":"volumebootdisk","imageID":"'"$3"'"}]}}'; }
+echo "{\"items\":[$(seat seat-01 r/a:latest sha256:old),$(seat seat-02 r/a:latest sha256:new),$(seat seat-03 r/a:v1 sha256:one),$(seat seat-04 r/b:x sha256:q),$(seat seat-05 r/a:latest r/a@sha256:zz)]}" | put pods
+t "only seats on an older copy are listed" eq "$(old_seats)" "eden-x seat-01"
+PATH=$OLDPATH
+t "image names" eq "$(image_repo docker.io/a/b:v1) $(image_repo localhost:5000/a/b) $(image_tag docker.io/a/b:v1) $(image_ref v2)" "docker.io/a/b localhost:5000/a/b v1 docker.io/victhedev/aiden:v2"
+registry() { printf '%s\n' '2026-04 sha256:a 21' 'latest sha256:c 9' 'v1 sha256:b 11' 'v2 sha256:c 9'; }
+t "versions: the newest first, with all its names" eq "$(remote_versions x | tr '\n' ';')" "sha256:c 9 latest,v2;sha256:b 11 v1;sha256:a 21 2026-04;"
+t "lab name suggestion" refuses "for example hcia-datacom." "$C" HCIA-Datacom --yes
+t "lab name suggestion with odd characters" refuses "for example monday-class-1." valid_lab_name "Monday Class_1!"
+"$C" dry --seats 2 --access nodeport --dry-run --yes > "$T/said" 2>&1
+t "create: dry run shows the seats" grep -q seat-02 "$T/said"
+t "create: dry run writes nothing" test ! -e "$LABS_DIR/dry"
+t "create: image version" "$C" img --seats 1 --access nodeport --image v2 --yes
+t "create: image version used" grep -q 'image: docker.io/victhedev/aiden:v2' "$LABS_DIR/img/manifests/seat-01-vm.yaml"
+echo 'LAB_IMAGE=docker.io/victhedev/aiden:v1' > "$EDEN_SETTINGS"
+t "chosen image wins over versions.env" eq "$(bash -c 'source "$1/lib/common.sh"; echo $LAB_IMAGE' _ "$ROOT")" docker.io/victhedev/aiden:v1; rm "$EDEN_SETTINGS"
+
+fwc() { fw_commands "192.0.2.1 192.0.2.2" 172.16.0.0/16 10.96.0.0/12; }
+t "firewall off: nothing to do" eq "$(fwc)" ""
+touch "$FAKE/fw"; mkdir -p "$FAKE/fw.d"; touch "$FAKE/fw.d/zone-public"
+t "firewall: opens for servers, pods and services" fw_apply "$(fwc)"
+t "firewall: all ranges" eq "$(sed -n 's/^src //p' "$FAKE/fw.d/zone-eden" | tr '\n' ' ')" "192.0.2.1 192.0.2.2 172.16.0.0/16 10.96.0.0/12 "
+t "firewall: only Remote Desktop from outside" eq "$(tr '\n' ' ' < "$FAKE/fw.d/pol-eden-seats")" "ingress-zone=ANY port=3389/tcp egress-zone=eden "
+t "firewall: nothing left to do afterwards" eq "$(fwc)" ""
+rm -rf "$FAKE/fw.d"; mkdir "$FAKE/fw.d"; touch "$FAKE/fw.d/zone-public"; printf 'target ACCEPT\nsrc 172.16.0.0/16\n' > "$FAKE/fw.d/zone-trusted"; fw_apply "$(fwc)"
+t "firewall: keeps a range someone already allowed" eq "$(sed -n 's/^src //p' "$FAKE/fw.d/zone-eden" | tr '\n' ' ')" "192.0.2.1 192.0.2.2 10.96.0.0/12 "
+fw_forget 192.0.2.2
+t "firewall: forgets a server that left" eq "$(sed -n 's/^src //p' "$FAKE/fw.d/zone-eden" | tr '\n' ' ')" "192.0.2.1 10.96.0.0/12 "
+t "firewall: seats are opened in that zone" grep -qx 'egress-zone=trusted' "$FAKE/fw.d/pol-eden-seats"
+rm -rf "$FAKE/fw" "$FAKE/fw.d"
+
 # The daily refresh of the package lists must not hold up setup or teardown
 f=$T/free; mkdir -p "$f"; for c in systemctl dnf; do printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n' $c "$f" > "$f/$c"; chmod +x "$f/$c"; done
 freed() { : > "$f/calls"; PATH=$f:$PATH bash -c 'source "$1/lib/common.sh"; source "$1/lib/os.sh"; OS_FAMILY=rhel; mirror_options() { :; }; rm() { :; }; '"$1" _ "$ROOT"; head -1 "$f/calls" | grep -q '^systemctl stop dnf-makecache.service' && grep -q '^dnf ' "$f/calls"; }
@@ -405,5 +499,5 @@ t "package refresh stopped before installing" freed '_dnf install -y x'
 t "package refresh stopped before removing Kubernetes" freed remove_kubernetes_packages
 t "package refresh stopped before removing containerd" freed 'remove_containerd_package present'
 
-t "scripts parse" bash -c 'cd "$1"; for f in setup.sh teardown.sh lib/*.sh install/*.sh network/*.sh lab/*.sh cluster/*.sh; do bash -n "$f" || exit 1; done' _ "$ROOT"
+t "scripts parse" bash -c 'cd "$1"; for f in setup.sh check-cluster.sh teardown.sh lib/*.sh install/*.sh network/*.sh lab/*.sh cluster/*.sh; do bash -n "$f" || exit 1; done' _ "$ROOT"
 echo "$pass passed, $failed failed"; [ "$failed" = 0 ]

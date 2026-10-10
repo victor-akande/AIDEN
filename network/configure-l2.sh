@@ -3,6 +3,7 @@
 set -Eeuo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 source "$EDEN_ROOT/lib/l2.sh"
+source "$EDEN_ROOT/lib/cluster.sh"
 
 usage() { cat <<'U'
 Usage: network/configure-l2.sh [options]
@@ -36,6 +37,8 @@ if [ "$SHOW" = 1 ]; then
   exit 0
 fi
 
+cni=$(cluster_cni)
+[ "$cni" = cilium ] || die "This cluster uses ${cni:-no known network plugin}, and only Cilium can give seats their own LAN address. Labs work with --access nodeport."
 l2_enabled || die "L2 announcements are off in Cilium. Run install/03-install-cilium.sh first."
 NODE_IP=$(node_ip)
 [ -n "$IFACE" ] || IFACE=$(ip -o -4 addr show | awk -v ip="$NODE_IP" '{split($4,a,"/"); if(a[1]==ip){print $2; exit}}')
