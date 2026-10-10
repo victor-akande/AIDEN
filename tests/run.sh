@@ -100,6 +100,21 @@ t "grow keeps addresses" "$C" two --seats 3 --yes
 t "grown addresses" eq "$(eps two)" "192.0.2.15 192.0.2.16 192.0.2.17 "
 t "ports" "$C" ports --seats 2 --access nodeport --nodeport-start 32766 --yes
 t "ports given" eq "$(eps ports)" "32766 32767 "
+eport() { "$C" ports --nodeport-start "$1" --yes; }
+t "new first port moves a lab that is not running" eport 30100
+t "moved ports" eq "$(eps ports)" "30100 30101 "
+t "and back to a lower one" eport 30090
+t "moved back" eq "$(eps ports)" "30090 30091 "
+sed -i 's/^NODEPORT_START=.*/NODEPORT_START=30200/' "$LABS_DIR/ports/lab.env"
+"$C" ports --regenerate >/dev/null
+t "first port edited in lab.env" eq "$(eps ports)" "30200 30201 "
+echo '{"kind":"Namespace","metadata":{"name":"eden-ports","labels":{"eden/lab":"ports"}}}' > "$FAKE/ns-eden-ports.json"
+t "a running lab keeps its ports, and says so" says "seats keep their addresses" eport 30300
+t "kept ports" eq "$(eps ports)" "30200 30201 "
+rm "$FAKE/ns-eden-ports.json"; eport 32766 >/dev/null
+t "new first address moves the seats" "$C" two --ip-start 192.0.2.16 --seats 2 --yes
+t "moved addresses" eq "$(eps two)" "192.0.2.16 192.0.2.17 "
+"$C" two --ip-start 192.0.2.15 --seats 3 --yes >/dev/null
 t "ports run out" refuses "free ports" "$C" ports2 --seats 1 --access nodeport --nodeport-start 32766 --yes
 echo '{"items":[{"metadata":{"namespace":"x","name":"y"},"spec":{"type":"NodePort","ports":[{"nodePort":30001}]}}]}' > "$FAKE/svc.json"
 t "skips used port" "$C" skip --seats 2 --access nodeport --yes

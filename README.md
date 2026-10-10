@@ -257,6 +257,7 @@ lab/apply.sh ccna-monday
 | Added seats | Creates only the new ones |
 | Memory, cores or image | Lists the affected seats and leaves them. Add `--recreate` to rebuild them. |
 | Fewer seats | Lists the extra ones and leaves them. Add `--prune` to delete them. |
+| First port, or first address | Moves the seats only if the lab is not running. Delete the lab first with `lab/delete.sh NAME`. |
 | `nodeport` to `l2`, or back | Replaces the addresses. VMs keep running, but students must reconnect. |
 
 If there is not enough memory, or an address is taken, it stops before creating any seat.

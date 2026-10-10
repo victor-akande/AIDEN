@@ -21,7 +21,8 @@ Usage: lab/create.sh [NAME] [options]
   --dry-run              Check the settings and show the result. Writes nothing.
   --regenerate           Rebuild the manifests from an edited lab.env, ask nothing
   --yes                  Accept defaults, ask nothing
-Run it again on an existing lab to change it. Seats keep their addresses.
+Run it again on an existing lab to change it. Seats keep their addresses,
+unless the lab is not running and you give another first port or address.
 U
 }
 NAME='' REGEN=0 DRY=0
@@ -60,6 +61,8 @@ else
   ACCESS=nodeport; if l2_pools | grep ' ours$' >/dev/null; then ACCESS=l2; fi
 fi
 
+old_start=$NODEPORT_START old_ip=$IP_START
+
 # An option answers its question; everything else is asked
 q() { # VAR question validator
   if [ -n "${opt[$1]:-}" ]; then "$3" "${opt[$1]}" || die "Invalid value for $1."; printf -v "$1" '%s' "${opt[$1]}"
@@ -87,7 +90,7 @@ mkdir -p "$LAB_DIR"; lab_lock
 # A lab that was refused leaves nothing behind
 cleanup() { rm -rf "$LAB_DIR/.new"; if [ ! -f "$LAB_DIR/lab.env" ]; then rm -rf "$LAB_DIR"; fi; }
 trap cleanup EXIT
-ns_exists || true
+running=0; if ns_exists; then running=1; fi
 
 # ---- Give every seat an address -------------------------------------------
 # Seats keep what they have. Other labs' addresses count as taken even if not deployed.
@@ -96,7 +99,29 @@ remember() { # seat mode value
   if [ "$2" = "$ACCESS" ] && [ "$3" != - ] && [ -z "${endpoint[$1]:-}" ]; then endpoint[$1]=$3; fi
 }
 while read -r s m e; do [ -z "$s" ] || remember "$s" "$m" "$e"; done <<<"$(live_endpoints)"
-if [ -f "$LAB_DIR/endpoints" ]; then while read -r s m e; do [ -z "$s" ] || remember "$s" "$m" "$e"; done < "$LAB_DIR/endpoints"; fi
+# A new first port or address moves the seats, but never under a running lab
+moved=0
+if [ -f "$LAB_DIR/endpoints" ]; then
+  if [ "$ACCESS" = nodeport ]; then
+    if [ "$NODEPORT_START" != "$old_start" ]; then moved=1; fi
+    first=$NODEPORT_START
+  else
+    if [ -n "$IP_START" ] && [ "$IP_START" != "$old_ip" ]; then moved=1; fi
+    first=${IP_START:-0.0.0.0}
+  fi
+  # Also after editing lab.env by hand
+  while read -r s m e; do
+    if [ -z "$s" ] || [ "$m" != "$ACCESS" ]; then continue; fi
+    if [ "$m" = nodeport ] && [ "$e" -lt "$first" ]; then moved=1; fi
+    if [ "$m" = l2 ] && [ "$(ip2int "$e")" -lt "$(ip2int "$first")" ]; then moved=1; fi
+  done < "$LAB_DIR/endpoints"
+fi
+if [ "$moved" = 1 ] && [ "$running" = 1 ]; then
+  moved=0
+  warn "This lab is running, so its seats keep their addresses. Only added seats start from $first."
+  info "To move them all, which erases the work on them: lab/delete.sh $LAB_NAME, then run this again."
+fi
+if [ -f "$LAB_DIR/endpoints" ] && [ "$moved" = 0 ]; then while read -r s m e; do [ -z "$s" ] || remember "$s" "$m" "$e"; done < "$LAB_DIR/endpoints"; fi
 if [ "$ACCESS" = l2 ]; then used=$(l2_used_ips); else used=$(used_nodeports); fi
 while read -r e owner; do [ -z "$e" ] || [ "${owner%%/*}" = "$NS" ] || taken[$e]=$owner; done <<<"$used"
 for f in "$LABS_DIR"/*/endpoints; do
